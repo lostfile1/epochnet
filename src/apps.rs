@@ -1,0 +1,649 @@
+//! Demo programs that run natively on epochnet: no IP needed anywhere, so
+//! they work straight over an Ethernet cable with `--raw`.
+//!
+//! Each one runs its own node and takes the same network options as
+//! `epochnet node` (--udp, --peer, --raw, --epoch, --key, --name).
+
+use epochnet::irc;
+use epochnet::stream::StreamEvent;
+use epochnet::*;
+use std::collections::HashMap;
+use std::io::{BufRead, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+type Card = ed25519_dalek::VerifyingKey;
+type Res<T> = Result<T, String>;
+
+pub struct App {
+    pub node: Node,
+    opts: HashMap<String, String>,
+    flags: Vec<String>,
+    pub args: Vec<String>,
+}
+
+fn short(c: &Card) -> String {
+    hex::encode(c.as_bytes())[..8].to_string()
+}
+
+impl App {
+    /// Parse network options plus this app's own (`with_value` take a value,
+    /// `flags` don't), start the node and wait until it has joined.
+    pub fn start(args: &[String], with_value: &[&str], flags: &[&str]) -> Res<App> {
+        let mut udp = None;
+        let mut peers = Vec::new();
+        let mut raws: Vec<String> = Vec::new();
+        let mut secs = 300;
+        let mut key = None;
+        let mut claims = Vec::new();
+        let (mut opts, mut fl, mut pos) = (HashMap::new(), Vec::new(), Vec::new());
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
+            match a.as_str() {
+                "--udp" => udp = Some(val()?),
+                "--peer" => peers.push(val()?),
+                "--raw" => raws.push(val()?),
+                "--epoch" => secs = val()?.parse().map_err(|_| "--epoch takes seconds")?,
+                "--key" => key = Some(val()?),
+                "--name" => claims.push(val()?),
+                f if flags.contains(&f) => fl.push(f.to_string()),
+                o if with_value.contains(&o) => {
+                    opts.insert(o.to_string(), val()?);
+                }
+                o if o.starts_with("--") => return Err(format!("unknown option {o}")),
+                p => pos.push(p.to_string()),
+            }
+        }
+        let identity = match key {
+            Some(k) => Identity::from_secret(
+                hex::decode(k).map_err(|_| "bad --key")?.try_into().map_err(|_| "key must be 32 bytes")?,
+            ),
+            None => Identity::generate(),
+        };
+        let mut node = Node::new(identity, Clock::new(secs));
+        if udp.is_some() || !peers.is_empty() {
+            let bind = udp.unwrap_or_else(|| "0.0.0.0:0".into());
+            node.add_transport(Box::new(UdpTransport::bind(&bind).map_err(|e| format!("--udp {bind}: {e}"))?));
+            for p in &peers {
+                node.add_peer(Link::Udp(p.parse().map_err(|_| format!("bad --peer {p}"))?));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if raws.iter().any(|r| r == "all") {
+                raws.retain(|r| r != "all");
+                raws.extend(ethernet_interfaces());
+            }
+            for iface in &raws {
+                node.add_transport(Box::new(
+                    EthTransport::open(iface).map_err(|e| format!("raw {iface}: {e} (needs root or CAP_NET_RAW)"))?,
+                ));
+            }
+        }
+        if node.links().is_empty() {
+            return Err("give a network: --raw <iface> (Ethernet, no IP) or --udp/--peer".into());
+        }
+        for c in &claims {
+            node.claim_name(c).map_err(|_| format!("{c}: names are a-z, 0-9 and '-'"))?;
+        }
+        println!("card  {}", node.card());
+        for l in node.links() {
+            println!("link  {l}");
+        }
+        node.announce().map_err(|e| e.to_string())?;
+        let mut app = App { node, opts, flags: fl, args: pos };
+        print!("joining...");
+        let _ = std::io::stdout().flush();
+        let t = Instant::now();
+        while app.node.table_size() == 0 {
+            app.step();
+            if t.elapsed() > Duration::from_secs(20) {
+                println!();
+                return Err("nobody answered: check the cable / --peer, and that another node is running".into());
+            }
+        }
+        // a moment for neighbours and any name claims to settle
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(800) {
+            app.step();
+        }
+        println!(" joined ({} neighbours)", app.node.table_size());
+        Ok(app)
+    }
+
+    pub fn opt(&self, name: &str) -> Option<&str> {
+        self.opts.get(name).map(String::as_str)
+    }
+    pub fn flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|f| f == name)
+    }
+
+    /// One turn of the network: keeps the node alive, reports name claims.
+    pub fn step(&mut self) -> Vec<Received> {
+        let _ = self.node.tick();
+        let got = self.node.poll().unwrap_or_default();
+        for r in self.node.take_claim_results() {
+            match r {
+                ClaimResult::Held { name, .. } => println!("  you hold {name}.ek"),
+                ClaimResult::Taken { name, holder, .. } => println!("! {name}.ek is taken by {}", short(&holder)),
+                ClaimResult::Lost { name, .. } => println!("! lost {name}.ek to a competing claim"),
+                ClaimResult::Released { .. } => {}
+            }
+        }
+        sleep(Duration::from_millis(1));
+        got
+    }
+
+    /// A card from "name.ek" or a full card, and make sure we can reach it.
+    pub fn reach(&mut self, who: &str) -> Res<Card> {
+        let card = if let Some(name) = who.strip_suffix(".ek") {
+            self.node.resolve_name(name).map_err(|_| format!("{who} isn't a valid name"))?;
+            let t = Instant::now();
+            loop {
+                self.step();
+                if let Some(r) = self.node.take_name_results().into_iter().find(|r| r.name == name) {
+                    match r.holder {
+                        Some(c) => break c,
+                        None if t.elapsed() < Duration::from_secs(15) => {
+                            sleep(Duration::from_millis(500)); // maybe it's still being claimed
+                            let _ = self.node.resolve_name(name);
+                        }
+                        None => return Err(format!("nobody holds {who}")),
+                    }
+                }
+                if t.elapsed() > Duration::from_secs(20) {
+                    return Err(format!("no answer about {who}"));
+                }
+            }
+        } else {
+            parse_card(who).map_err(|_| format!("{who}: give a name like files.ek or a full card"))?
+        };
+        if self.node.resolve(&card).is_none() {
+            self.node.find(&card);
+            let t = Instant::now();
+            while self.node.resolve(&card).is_none() {
+                self.step();
+                if t.elapsed() > Duration::from_secs(15) {
+                    return Err(format!("can't find {who} on the network"));
+                }
+            }
+        }
+        Ok(card)
+    }
+}
+
+fn stdin_lines() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+// ------------------------------------------------------------------ ping
+
+pub fn ping(args: &[String]) -> Res<()> {
+    let mut app = App::start(args, &["--count", "--size"], &[])?;
+    let who = app.args.first().cloned().ok_or("usage: epochnet ping <name.ek|card> [--count N] [--size bytes]")?;
+    let count: u32 = app.opt("--count").map(|c| c.parse().unwrap_or(5)).unwrap_or(5);
+    let size: usize = app.opt("--size").map(|c| c.parse().unwrap_or(56)).unwrap_or(56);
+    let card = app.reach(&who)?;
+    println!("PING {who} ({}): {size} bytes of data", short(&card));
+    let mut sent: HashMap<u32, Instant> = HashMap::new();
+    let mut rtts = Vec::new();
+    let mut next = Instant::now();
+    let mut seq = 0;
+    let mut last = Instant::now();
+    while seq < count || last.elapsed() < Duration::from_secs(2) {
+        if seq < count && Instant::now() >= next {
+            app.node.ping(&card, seq, size).map_err(|e| e.to_string())?;
+            sent.insert(seq, Instant::now());
+            seq += 1;
+            next += Duration::from_secs(1);
+            last = Instant::now();
+        }
+        app.step();
+        for r in app.node.take_echo_replies() {
+            if let Some(t) = sent.remove(&r.id) {
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                rtts.push(ms);
+                println!("{} bytes from {who}: seq={} time={ms:.2} ms hops={}", r.bytes, r.id, r.hops);
+            }
+        }
+    }
+    let lost = count as usize - rtts.len();
+    println!("--- {who} ping statistics ---");
+    println!("{count} sent, {} received, {:.0}% loss", rtts.len(), 100.0 * lost as f64 / count.max(1) as f64);
+    if !rtts.is_empty() {
+        let min = rtts.iter().cloned().fold(f64::MAX, f64::min);
+        let max = rtts.iter().cloned().fold(0.0, f64::max);
+        let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
+        println!("rtt min/avg/max = {min:.2}/{avg:.2}/{max:.2} ms");
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- speed
+
+const SPEED_MAGIC: &[u8] = b"EPSPEED\n";
+
+pub fn speed(args: &[String]) -> Res<()> {
+    let mut app = App::start(args, &["--mb"], &["--serve"])?;
+    if app.flag("--serve") {
+        println!("speed test server ready; run: epochnet speed <this name or card>");
+        let mut runs: HashMap<(Card, u32), (Instant, usize)> = HashMap::new();
+        loop {
+            app.step();
+            for e in app.node.take_stream_events() {
+                match e {
+                    StreamEvent::Opened { peer, id } => {
+                        runs.insert((peer, id), (Instant::now(), 0));
+                        println!("  test from {} started", short(&peer));
+                    }
+                    StreamEvent::Data { peer, id, data } => {
+                        if let Some(r) = runs.get_mut(&(peer, id)) {
+                            r.1 += data.len();
+                        }
+                    }
+                    StreamEvent::Finished { peer, id } => {
+                        let _ = app.node.stream_finish(&peer, id);
+                        if let Some((t, n)) = runs.remove(&(peer, id)) {
+                            let s = t.elapsed().as_secs_f64();
+                            let mb = n.saturating_sub(SPEED_MAGIC.len()) as f64 / 1e6;
+                            println!("  {}: {mb:.1} MB in {s:.2}s = {:.1} MB/s ({:.0} Mbit/s)", short(&peer), mb / s, 8.0 * mb / s);
+                        }
+                    }
+                    StreamEvent::Reset { peer, id, reason } => {
+                        runs.remove(&(peer, id));
+                        println!("  test from {} stopped: {reason}", short(&peer));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let who = app.args.first().cloned().ok_or("usage: epochnet speed --serve   |   epochnet speed <who> [--mb N]")?;
+    let mb: usize = app.opt("--mb").map(|m| m.parse().unwrap_or(20)).unwrap_or(20).clamp(1, 1000);
+    let card = app.reach(&who)?;
+    println!("sending {mb} MB to {who}...");
+    let mut data = SPEED_MAGIC.to_vec();
+    data.extend((0..mb * 1_000_000).map(|i| (i % 251) as u8));
+    let t = Instant::now();
+    let id = app.node.send_bulk(&card, &data).map_err(|e| e.to_string())?;
+    let mut tick = Instant::now();
+    loop {
+        app.step();
+        for e in app.node.take_stream_events() {
+            match e {
+                StreamEvent::Delivered { id: i, .. } if i == id => {
+                    let s = t.elapsed().as_secs_f64();
+                    let m = mb as f64;
+                    println!("{m:.0} MB delivered and acknowledged in {s:.2}s = {:.1} MB/s ({:.0} Mbit/s)", m / s, 8.0 * m / s);
+                    return Ok(());
+                }
+                StreamEvent::Reset { id: i, reason, .. } if i == id => return Err(format!("stopped: {reason}")),
+                _ => {}
+            }
+        }
+        if tick.elapsed() > Duration::from_secs(1) {
+            tick = Instant::now();
+            if let Some((done, total)) = app.node.stream_progress(&card, id) {
+                println!("  {:.0}%", 100.0 * done as f64 / total.max(1) as f64);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------- share / get
+
+/// Largest file `share` will serve (it's read into memory).
+const SHARE_MAX: u64 = 512 * 1024 * 1024;
+
+fn listing(dir: &Path) -> String {
+    let mut files: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    m.is_file().then(|| (e.file_name().to_string_lossy().into_owned(), m.len()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files.iter().map(|(n, s)| format!("{s}\t{n}\n")).collect()
+}
+
+/// Only plain names inside the shared folder: no paths, no "..".
+fn safe_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." || name.starts_with('.') {
+        return None;
+    }
+    let p = dir.join(name);
+    let m = std::fs::symlink_metadata(&p).ok()?;
+    (m.is_file() && m.len() <= SHARE_MAX).then_some(p)
+}
+
+pub fn share(args: &[String]) -> Res<()> {
+    let mut app = App::start(args, &[], &[])?;
+    let dir = PathBuf::from(app.args.first().cloned().ok_or("usage: epochnet share <folder> [--name files]")?);
+    if !dir.is_dir() {
+        return Err(format!("{} isn't a folder", dir.display()));
+    }
+    println!("sharing {} (top-level files only); others run: epochnet get <this name or card> [file]", dir.display());
+    let mut reqs: HashMap<(Card, u32), irc::LineBuf> = HashMap::new();
+    loop {
+        app.step();
+        for e in app.node.take_stream_events() {
+            match e {
+                StreamEvent::Opened { peer, id } => {
+                    reqs.insert((peer, id), irc::LineBuf::default());
+                }
+                StreamEvent::Data { peer, id, data } => {
+                    let Some(buf) = reqs.get_mut(&(peer, id)) else { continue };
+                    let Some(line) = buf.push(&data).into_iter().next() else { continue };
+                    reqs.remove(&(peer, id));
+                    let reply = match line.split_once(' ').unwrap_or((line.as_str(), "")) {
+                        ("LIST", _) => {
+                            println!("  {} listed the folder", short(&peer));
+                            format!("OK list\n{}", listing(&dir)).into_bytes()
+                        }
+                        ("GET", name) => match safe_file(&dir, name).and_then(|p| std::fs::read(p).ok()) {
+                            Some(bytes) => {
+                                println!("  {} downloads {name} ({} bytes)", short(&peer), bytes.len());
+                                let mut r = format!("OK {}\n", bytes.len()).into_bytes();
+                                r.extend_from_slice(&bytes);
+                                r
+                            }
+                            None => b"ERR no such file\n".to_vec(),
+                        },
+                        _ => b"ERR say LIST or GET <file>\n".to_vec(),
+                    };
+                    let _ = app.node.stream_write(&peer, id, &reply);
+                    let _ = app.node.stream_finish(&peer, id);
+                }
+                StreamEvent::Finished { peer, id } | StreamEvent::Reset { peer, id, .. } => {
+                    reqs.remove(&(peer, id));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn get(args: &[String]) -> Res<()> {
+    let mut app = App::start(args, &["--out"], &[])?;
+    let who = app.args.first().cloned().ok_or("usage: epochnet get <who> [file] [--out dir]")?;
+    let file = app.args.get(1).cloned();
+    let out_dir = PathBuf::from(app.opt("--out").unwrap_or("."));
+    let card = app.reach(&who)?;
+    let request = match &file {
+        Some(f) => format!("GET {f}\n"),
+        None => "LIST\n".into(),
+    };
+    let id = app.node.open_stream(&card);
+    app.node.stream_write(&card, id, request.as_bytes()).map_err(|e| e.to_string())?;
+    app.node.stream_finish(&card, id).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let mut body = Vec::new();
+    loop {
+        app.step();
+        for e in app.node.take_stream_events() {
+            match e {
+                StreamEvent::Data { peer, id: i, data } if peer == card && i == id => body.extend_from_slice(&data),
+                StreamEvent::Finished { peer, id: i } if peer == card && i == id => {
+                    let nl = body.iter().position(|&b| b == b'\n').ok_or("empty answer")?;
+                    let head = String::from_utf8_lossy(&body[..nl]).to_string();
+                    let rest = &body[nl + 1..];
+                    if let Some(err) = head.strip_prefix("ERR ") {
+                        return Err(err.to_string());
+                    }
+                    match &file {
+                        None => {
+                            println!("files on {who}:");
+                            for l in String::from_utf8_lossy(rest).lines() {
+                                if let Some((size, name)) = l.split_once('\t') {
+                                    println!("  {size:>12}  {name}");
+                                }
+                            }
+                        }
+                        Some(f) => {
+                            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                            let base = Path::new(f).file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or("file".into());
+                            let mut path = out_dir.join(&base);
+                            let mut n = 1;
+                            while path.exists() {
+                                path = out_dir.join(format!("{n}-{base}"));
+                                n += 1;
+                            }
+                            std::fs::write(&path, rest).map_err(|e| e.to_string())?;
+                            let s = t.elapsed().as_secs_f64();
+                            println!(
+                                "saved {} ({} bytes in {s:.2}s, {:.1} MB/s)",
+                                path.display(),
+                                rest.len(),
+                                rest.len() as f64 / 1e6 / s.max(0.001)
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                StreamEvent::Reset { peer, id: i, reason } if peer == card && i == id => return Err(format!("stopped: {reason}")),
+                _ => {}
+            }
+        }
+        if t.elapsed() > Duration::from_secs(600) {
+            return Err("took too long".into());
+        }
+    }
+}
+
+// ------------------------------------------------------------------- IRC
+
+pub fn irc_server(args: &[String]) -> Res<()> {
+    let mut args = args.to_vec();
+    if !args.iter().any(|a| a == "--name") {
+        args.extend(["--name".to_string(), "chat".to_string()]);
+    }
+    let name = args.iter().position(|a| a == "--name").map(|i| args[i + 1].clone()).unwrap_or("chat".into());
+    let mut app = App::start(&args, &[], &[])?;
+    let mut host = irc::Host::new(&format!("{name}.ek"));
+    println!("IRC server {name}.ek running. Join with: epochnet irc --server {name}.ek --nick <you>");
+    loop {
+        app.step();
+        let ev = app.node.take_stream_events();
+        for l in host.on_events(&mut app.node, ev) {
+            println!("{l}  ({} connected)", host.connections());
+        }
+    }
+}
+
+/// Turn a server line into something readable; None to hide it.
+fn show(line: &str, me: &str) -> Option<String> {
+    let (prefix, rest) = match line.strip_prefix(':') {
+        Some(l) => l.split_once(' ').unwrap_or((l, "")),
+        None => ("", line),
+    };
+    let m = irc::parse(rest)?;
+    let nick = prefix.split('!').next().unwrap_or(prefix);
+    let host = prefix.split('@').nth(1).unwrap_or("");
+    let p = |i: usize| m.params.get(i).map(String::as_str).unwrap_or("");
+    Some(match m.command.as_str() {
+        "PRIVMSG" if p(0).starts_with('#') => format!("[{}] <{nick}> {}", p(0), p(1)),
+        "PRIVMSG" => format!("*{nick}* {}", p(1)),
+        "NOTICE" => format!("-{nick}- {}", p(1)),
+        "JOIN" => format!("* {nick} ({host}) joined {}", p(0)),
+        "PART" => format!("* {nick} left {} {}", p(0), p(1)),
+        "QUIT" => format!("* {nick} quit ({})", p(0)),
+        "NICK" => format!("* {nick} is now {}", p(0)),
+        "TOPIC" => format!("* {nick} set the topic of {}: {}", p(0), p(1)),
+        "353" => format!("* in {}: {}", p(2), p(3)),
+        "322" => format!("  {} ({} users) {}", p(1), p(2), p(3)),
+        "332" => format!("* topic of {}: {}", p(1), p(2)),
+        "311" => format!("* {} is {}@{} ({})", p(1), p(2), p(3), p(5)),
+        "319" => format!("* {} is on {}", p(1), p(2)),
+        "366" | "315" | "318" | "321" | "323" | "004" | "375" | "376" | "221" | "324" | "PONG" => return None,
+        "ERROR" => format!("! {}", p(0)),
+        c if c.len() == 3 && c.starts_with(['4', '5']) => format!("! {}", m.params.last().map(String::as_str).unwrap_or("")),
+        c if c.len() == 3 && c.chars().all(|x| x.is_ascii_digit()) => m.params.last().cloned().unwrap_or_default(),
+        _ => {
+            let _ = me;
+            line.to_string()
+        }
+    })
+}
+
+pub fn irc_client(args: &[String]) -> Res<()> {
+    let mut app = App::start(args, &["--server", "--nick", "--channel", "--bridge"], &[])?;
+    let server = app.opt("--server").unwrap_or("chat.ek").to_string();
+    let card = app.reach(&server)?;
+    if let Some(addr) = app.opt("--bridge").map(str::to_string) {
+        return irc_bridge(app, card, &addr);
+    }
+    let mut nick = app.opt("--nick").map(str::to_string).unwrap_or_else(|| format!("user{}", &short(&app.node.public())[..4]));
+    let mut client = irc::Client::connect(&mut app.node, &card, &nick).map_err(|e| e.to_string())?;
+    let mut current = app.opt("--channel").map(str::to_string);
+    if let Some(c) = &current {
+        client.send(&mut app.node, &format!("JOIN {c}")).map_err(|e| e.to_string())?;
+    }
+    println!("connected to {server}. Type /help for commands.");
+    let input = stdin_lines();
+    loop {
+        app.step();
+        let ev = app.node.take_stream_events();
+        let (lines, alive) = client.on_events(&mut app.node, &ev);
+        for l in lines {
+            if let Some(s) = show(&l, &nick) {
+                println!("{s}");
+            }
+            // keep track of our nick if the server confirms a change
+            if let Some(rest) = l.strip_prefix(&format!(":{nick}!"))
+                && let Some(new) = rest.split(" NICK :").nth(1)
+            {
+                nick = new.to_string();
+            }
+        }
+        if !alive {
+            println!("disconnected from {server}");
+            return Ok(());
+        }
+        while let Ok(line) = input.try_recv() {
+            let line = line.trim();
+            let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let send = |app: &mut App, client: &irc::Client, l: &str| {
+                let _ = client.send(&mut app.node, l);
+            };
+            match cmd {
+                "" => {}
+                "/help" => println!(
+                    "  /join #chan  /part [#chan]  /msg nick text  /nick name  /names [#chan]  /list\n  /topic [#chan] [text]  /whois nick  /quit [msg]  /raw LINE   (plain text talks in the current channel)"
+                ),
+                "/join" => {
+                    send(&mut app, &client, &format!("JOIN {rest}"));
+                    current = rest.split(',').next().map(str::to_string);
+                }
+                "/part" => {
+                    let c = if rest.is_empty() { current.clone().unwrap_or_default() } else { rest.to_string() };
+                    send(&mut app, &client, &format!("PART {c}"));
+                }
+                "/msg" => match rest.split_once(' ') {
+                    Some((to, text)) => {
+                        send(&mut app, &client, &format!("PRIVMSG {to} :{text}"));
+                        println!("-> *{to}* {text}");
+                    }
+                    None => println!("! usage: /msg nick text"),
+                },
+                "/nick" => send(&mut app, &client, &format!("NICK {rest}")),
+                "/names" => send(&mut app, &client, &format!("NAMES {}", if rest.is_empty() { current.clone().unwrap_or_default() } else { rest.to_string() })),
+                "/list" => send(&mut app, &client, "LIST"),
+                "/whois" => send(&mut app, &client, &format!("WHOIS {rest}")),
+                "/topic" => {
+                    let (chan, text) = if rest.starts_with('#') { rest.split_once(' ').unwrap_or((rest, "")) } else { (current.as_deref().unwrap_or(""), rest) };
+                    let l = if text.is_empty() { format!("TOPIC {chan}") } else { format!("TOPIC {chan} :{text}") };
+                    send(&mut app, &client, &l);
+                }
+                "/raw" => send(&mut app, &client, rest),
+                "/quit" => {
+                    send(&mut app, &client, &format!("QUIT :{}", if rest.is_empty() { "bye" } else { rest }));
+                    let _ = app.node.stream_finish(&client.server, client.id);
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_millis(500) {
+                        app.step();
+                    }
+                    return Ok(());
+                }
+                c if c.starts_with('/') => println!("! unknown command {c} (try /help)"),
+                _ => match &current {
+                    Some(chan) => {
+                        send(&mut app, &client, &format!("PRIVMSG {chan} :{line}"));
+                        println!("[{chan}] <{nick}> {line}");
+                    }
+                    None => println!("! join a channel first: /join #epochnet"),
+                },
+            }
+        }
+    }
+}
+
+/// Let a standard IRC app connect locally; each of its connections becomes
+/// an epochnet stream to the server.
+fn irc_bridge(mut app: App, card: Card, addr: &str) -> Res<()> {
+    let listener = TcpListener::bind(addr).map_err(|e| format!("--bridge {addr}: {e}"))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    println!("bridge ready: point your IRC app at {addr} (no TLS); it reaches the server over epochnet");
+    let mut conns: Vec<(TcpStream, u32)> = Vec::new();
+    let mut buf = vec![0u8; 16384];
+    loop {
+        app.step();
+        while let Ok((s, from)) = listener.accept() {
+            let _ = s.set_nonblocking(true);
+            let id = app.node.open_stream(&card);
+            println!("  IRC app connected from {from}");
+            conns.push((s, id));
+        }
+        for e in app.node.take_stream_events() {
+            match e {
+                StreamEvent::Data { peer, id, data } if peer == card => {
+                    if let Some((s, _)) = conns.iter_mut().find(|(_, i)| *i == id) {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.write_all(&data);
+                        let _ = s.set_nonblocking(true);
+                    }
+                }
+                StreamEvent::Finished { peer, id } | StreamEvent::Reset { peer, id, .. } if peer == card => {
+                    conns.retain(|(s, i)| {
+                        if *i == id {
+                            let _ = s.shutdown(std::net::Shutdown::Both);
+                        }
+                        *i != id
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut closed = Vec::new();
+        for (s, id) in conns.iter_mut() {
+            match s.read(&mut buf) {
+                Ok(0) => closed.push(*id),
+                Ok(n) => {
+                    let _ = app.node.stream_write(&card, *id, &buf[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => closed.push(*id),
+            }
+        }
+        for id in closed {
+            let _ = app.node.stream_finish(&card, id);
+            conns.retain(|(_, i)| *i != id);
+            println!("  IRC app disconnected");
+        }
+    }
+}
