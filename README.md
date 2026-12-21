@@ -350,3 +350,7 @@ loop {
 - **Return paths are learned, not authenticated.** A node can send envelopes with a fake source and misdirect a router's replies for that address. Contents stay sealed, so this lets someone drop traffic, not read it.
 - **Envelopes nest once per router** whose own way onward runs through another router. Each layer costs 35 bytes, so very deep detours eventually exceed the packet size limit and are refused.
 - Not audited.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
