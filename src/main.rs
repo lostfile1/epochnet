@@ -1,4 +1,5 @@
 mod apps;
+mod config;
 
 use epochnet::*;
 use epochnet::stream::StreamEvent;
@@ -14,7 +15,8 @@ fn usage() {
     eprintln!(
         "epochnet — addresses from epoch keys instead of IPs
 
-  epochnet keygen                    new identity (secret + contact card)
+  epochnet init                      make a key and a starter config (~/.config/epochnet)
+  epochnet keygen [--save [file]]    new identity (secret + contact card)
   epochnet addr <card> [secs]        where that identity lives now
   epochnet demo [nodes]              network from one seed: lookups, names, a bulk transfer
   epochnet node [options]            run a node (chat from stdin, or relay only)
@@ -35,12 +37,13 @@ node options (combine freely; a node with several transports is a gateway):
   --raw <iface>        optional: epochnet straight on an Ethernet cable, no IP/UDP (root, Linux).
                        Repeat it, or use --raw all, to route between several cables
   --epoch <secs>       epoch length, default 300; every node must agree
-  --key <secret-hex>   identity from `keygen` (otherwise a fresh one)
+  --key <hex|file>     identity from `keygen` or a key file (otherwise a fresh one)
   --name <name>        register a name once joined, e.g. --name alice (repeatable)
   --names <file>       keep pinned names here between runs
   --recv <dir>         where received files go (default ./received)
-  --tun <name>         virtual network interface (e.g. ek0, root, Linux): every card gets an
-                       IPv6 and an IPv4 address; ordinary programs (ping, ssh, web) work over it
+  --tun <name>         virtual network interface (e.g. ek0, root, Linux). Only then does a card
+                       get IP addresses (IPv6 + IPv4), so ordinary programs (ping, ssh, web) work
+  --config <file>      settings file (default ~/.config/epochnet/config); --no-config skips it
   --dns <ip:port>      where to answer DNS for *.ek names (default 127.0.0.1:5353 with --tun;
                        off to disable)
 
@@ -54,7 +57,7 @@ node commands:
   /release <name>      give a name up so someone else can have it
   /whois <name>        who holds a name
   /pin <name> <who>    decide which card a name means to you
-  /ip <who>            the IP addresses of a card or name (for --tun)
+  /ip <who>            the IP addresses of a card or name (only with --tun)
   /unpin <name>  /names  /find <card>  /routes  /table  /card  /addr  /stats  /quit"
     );
 }
@@ -64,7 +67,18 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("keygen") => {
             let id = Identity::generate();
-            println!("secret: {}", hex::encode(id.secret_bytes()));
+            match args.get(2).map(String::as_str) {
+                Some("--save") => {
+                    let path = args.get(3).map(|p| config::expand(p)).or_else(|| config::config_dir().map(|d| d.join("key")));
+                    let Some(path) = path else { return usage() };
+                    if let Err(e) = config::save_key(&path, &id) {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("saved:  {} (use --key {})", path.display(), path.display());
+                }
+                _ => println!("secret: {}", hex::encode(id.secret_bytes())),
+            }
             println!("card:   {}", id.card());
         }
         Some("addr") => {
@@ -79,7 +93,14 @@ fn main() {
         }
         Some("demo") => demo(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200)),
         Some(app @ ("ping" | "speed" | "share" | "get" | "irc-server" | "irc")) => {
-            let rest = &args[2..];
+            let rest = match config::with_config(app, &args[2..]) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let rest = &rest[..];
             let r = match app {
                 "ping" => apps::ping(rest),
                 "speed" => apps::speed(rest),
@@ -93,8 +114,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("init") => {
+            if let Err(e) = config::init() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("node") => {
-            if let Err(e) = run_node(&args[2..]) {
+            if let Err(e) = config::with_config("node", &args[2..]).map_err(Into::into).and_then(|a| run_node(&a)) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -124,6 +151,8 @@ const IP_QUEUE: usize = 16;
 
 struct App {
     node: Node,
+    /// Whether --tun is on: IP addresses are only shown and used then.
+    tun_on: bool,
     /// Things to do once a name resolves.
     pending: Vec<(String, Action)>,
     /// Our outgoing streams: what they carry, size, when started.
@@ -490,17 +519,14 @@ fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--epoch" => secs = val()?.parse()?,
             "--key" => key = Some(val()?),
             "--name" => claims.push(val()?),
-            "--names" => pins_file = Some(PathBuf::from(val()?)),
+            "--names" => pins_file = Some(config::expand(&val()?)),
             "--recv" => recv_dir = PathBuf::from(val()?),
             "--tun" => tun_name = Some(val()?),
             "--dns" => dns_addr = Some(val()?),
             _ => return Err(format!("unknown option {a}").into()),
         }
     }
-    let identity = match key {
-        Some(k) => Identity::from_secret(hex::decode(k)?.try_into().map_err(|_| "key must be 32 bytes")?),
-        None => Identity::generate(),
-    };
+    let identity = config::load_identity(key.as_deref())?;
     let mut node = Node::new(identity, Clock::new(secs));
     if udp.is_some() || !peers.is_empty() {
         let bind = udp.unwrap_or_else(|| "0.0.0.0:0".into());
@@ -535,7 +561,6 @@ fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("card  {}", node.card());
     println!("addr  {}  (epoch {}, {}s)", node.address(), node.epoch(), secs);
-    println!("ip    {} and {}", ipv6_of(&node.public()), ipv4_of(&node.public()));
     for l in node.links() {
         println!("link  {l}");
     }
@@ -550,8 +575,10 @@ fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let t = epochnet::tun::Tun::create(name, ipv6_of(&node.public()), ipv4_of(&node.public()))
                 .map_err(|e| format!("--tun {name}: {e} (needs root or CAP_NET_ADMIN, and the ip command)"))?;
             if t.ipv6 {
+                println!("ip    {} and {}", ipv6_of(&node.public()), ipv4_of(&node.public()));
                 println!("tun   {} is up: fdec::/16 and 100.64.0.0/10 go over epochnet", t.name());
             } else {
+                println!("ip    {}", ipv4_of(&node.public()));
                 println!("tun   {} is up: 100.64.0.0/10 goes over epochnet (this system has IPv6 turned off)", t.name());
             }
             Some(t)
@@ -561,6 +588,9 @@ fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(target_os = "linux"))]
     if tun_name.is_some() {
         return Err("--tun is Linux-only for now".into());
+    }
+    if tun_name.is_none() && dns_addr.as_deref().is_some_and(|a| a != "off") {
+        return Err("--dns answers with IP addresses, which only exist with --tun".into());
     }
     let dns_addr = match dns_addr.as_deref() {
         Some("off") => None,
@@ -588,6 +618,7 @@ fn run_node(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(target_os = "linux")]
         tun,
         ip_waiting: HashMap::new(),
+        tun_on: tun_name.is_some(),
         dns,
         dns_waiting: Vec::new(),
     };
@@ -691,6 +722,7 @@ fn command(app: &mut App, line: &str) -> bool {
                 println!("! you don't hold {name}.ek");
             }
         }
+        "/ip" if !app.tun_on => println!("! IP addresses only exist with --tun; without it epochnet uses cards and names"),
         "/ip" => match app.who(rest) {
             Ok(w) => app.do_to(w, Action::ShowIp),
             Err(e) => println!("! {e}"),

@@ -58,12 +58,7 @@ impl App {
                 p => pos.push(p.to_string()),
             }
         }
-        let identity = match key {
-            Some(k) => Identity::from_secret(
-                hex::decode(k).map_err(|_| "bad --key")?.try_into().map_err(|_| "key must be 32 bytes")?,
-            ),
-            None => Identity::generate(),
-        };
+        let identity = crate::config::load_identity(key.as_deref())?;
         let mut node = Node::new(identity, Clock::new(secs));
         if udp.is_some() || !peers.is_empty() {
             let bind = udp.unwrap_or_else(|| "0.0.0.0:0".into());
@@ -303,9 +298,14 @@ pub fn speed(args: &[String]) -> Res<()> {
 }
 
 // ----------------------------------------------------------- share / get
+//
+// Files are streamed in pieces on both ends: `share` reads a little more
+// whenever the stream's backlog drains, and `get` writes to a .part file as
+// data arrives, so file size is limited by disk, not memory.
 
-/// Largest file `share` will serve (it's read into memory).
-const SHARE_MAX: u64 = 512 * 1024 * 1024;
+/// Read more of a file once the stream's unacknowledged backlog is below this.
+const SHARE_BACKLOG: usize = 2 * 1024 * 1024;
+const SHARE_PIECE: usize = 64 * 1024;
 
 fn listing(dir: &Path) -> String {
     let mut files: Vec<(String, u64)> = std::fs::read_dir(dir)
@@ -329,10 +329,17 @@ fn safe_file(dir: &Path, name: &str) -> Option<PathBuf> {
     }
     let p = dir.join(name);
     let m = std::fs::symlink_metadata(&p).ok()?;
-    (m.is_file() && m.len() <= SHARE_MAX).then_some(p)
+    m.is_file().then_some(p)
+}
+
+/// A file being sent: what's left to read of it.
+struct Upload {
+    file: std::fs::File,
+    left: u64,
 }
 
 pub fn share(args: &[String]) -> Res<()> {
+    use std::io::Read;
     let mut app = App::start(args, &[], &[])?;
     let dir = PathBuf::from(app.args.first().cloned().ok_or("usage: epochnet share <folder> [--name files]")?);
     if !dir.is_dir() {
@@ -340,6 +347,8 @@ pub fn share(args: &[String]) -> Res<()> {
     }
     println!("sharing {} (top-level files only); others run: epochnet get <this name or card> [file]", dir.display());
     let mut reqs: HashMap<(Card, u32), irc::LineBuf> = HashMap::new();
+    let mut uploads: HashMap<(Card, u32), Upload> = HashMap::new();
+    let mut piece = vec![0u8; SHARE_PIECE];
     loop {
         app.step();
         for e in app.node.take_stream_events() {
@@ -354,32 +363,101 @@ pub fn share(args: &[String]) -> Res<()> {
                     let reply = match line.split_once(' ').unwrap_or((line.as_str(), "")) {
                         ("LIST", _) => {
                             println!("  {} listed the folder", short(&peer));
-                            format!("OK list\n{}", listing(&dir)).into_bytes()
+                            format!("OK list\n{}", listing(&dir))
                         }
-                        ("GET", name) => match safe_file(&dir, name).and_then(|p| std::fs::read(p).ok()) {
-                            Some(bytes) => {
-                                println!("  {} downloads {name} ({} bytes)", short(&peer), bytes.len());
-                                let mut r = format!("OK {}\n", bytes.len()).into_bytes();
-                                r.extend_from_slice(&bytes);
-                                r
+                        ("GET", name) => {
+                            let opened = safe_file(&dir, name).and_then(|p| {
+                                let f = std::fs::File::open(p).ok()?;
+                                let len = f.metadata().ok()?.len();
+                                Some((f, len))
+                            });
+                            match opened {
+                                Some((file, len)) => {
+                                    println!("  {} downloads {name} ({len} bytes)", short(&peer));
+                                    uploads.insert((peer, id), Upload { file, left: len });
+                                    format!("OK {len}\n")
+                                }
+                                None => "ERR no such file\n".into(),
                             }
-                            None => b"ERR no such file\n".to_vec(),
-                        },
-                        _ => b"ERR say LIST or GET <file>\n".to_vec(),
+                        }
+                        _ => "ERR say LIST or GET <file>\n".into(),
                     };
-                    let _ = app.node.stream_write(&peer, id, &reply);
-                    let _ = app.node.stream_finish(&peer, id);
+                    let _ = app.node.stream_write(&peer, id, reply.as_bytes());
+                    if !uploads.contains_key(&(peer, id)) {
+                        let _ = app.node.stream_finish(&peer, id);
+                    }
                 }
-                StreamEvent::Finished { peer, id } | StreamEvent::Reset { peer, id, .. } => {
+                StreamEvent::Reset { peer, id, .. } => {
+                    reqs.remove(&(peer, id));
+                    if uploads.remove(&(peer, id)).is_some() {
+                        println!("  {} stopped a download", short(&peer));
+                    }
+                }
+                StreamEvent::Finished { peer, id } => {
                     reqs.remove(&(peer, id));
                 }
                 _ => {}
             }
         }
+        // top up every running upload whose backlog has drained
+        let mut done = Vec::new();
+        for (&(peer, id), up) in uploads.iter_mut() {
+            while app.node.stream_backlog(&peer, id).is_some_and(|b| b < SHARE_BACKLOG) && up.left > 0 {
+                let want = (up.left as usize).min(SHARE_PIECE);
+                match up.file.read(&mut piece[..want]) {
+                    Ok(0) | Err(_) => {
+                        // file shrank or broke under us: stop rather than send short
+                        app.node.stream_reset(&peer, id);
+                        up.left = 0;
+                        break;
+                    }
+                    Ok(n) => {
+                        let _ = app.node.stream_write(&peer, id, &piece[..n]);
+                        up.left -= n as u64;
+                    }
+                }
+            }
+            if up.left == 0 {
+                let _ = app.node.stream_finish(&peer, id);
+                done.push((peer, id));
+            } else if app.node.stream_backlog(&peer, id).is_none() {
+                done.push((peer, id)); // stream went away
+            }
+        }
+        for k in done {
+            uploads.remove(&k);
+        }
+    }
+}
+
+/// Where a download is going.
+struct Download {
+    part: PathBuf,
+    path: PathBuf,
+    file: std::fs::File,
+    size: u64,
+    got: u64,
+}
+
+fn free_path(out_dir: &Path, base: &str) -> PathBuf {
+    let mut path = out_dir.join(base);
+    let mut n = 1;
+    while path.exists() || path.with_extension(part_ext(&path)).exists() {
+        path = out_dir.join(format!("{n}-{base}"));
+        n += 1;
+    }
+    path
+}
+
+fn part_ext(p: &Path) -> String {
+    match p.extension() {
+        Some(e) => format!("{}.part", e.to_string_lossy()),
+        None => "part".into(),
     }
 }
 
 pub fn get(args: &[String]) -> Res<()> {
+    use std::io::Write;
     let mut app = App::start(args, &["--out"], &[])?;
     let who = app.args.first().cloned().ok_or("usage: epochnet get <who> [file] [--out dir]")?;
     let file = app.args.get(1).cloned();
@@ -393,55 +471,106 @@ pub fn get(args: &[String]) -> Res<()> {
     app.node.stream_write(&card, id, request.as_bytes()).map_err(|e| e.to_string())?;
     app.node.stream_finish(&card, id).map_err(|e| e.to_string())?;
     let t = Instant::now();
-    let mut body = Vec::new();
+    let mut head: Vec<u8> = Vec::new(); // until the first newline
+    let mut listing_body: Vec<u8> = Vec::new();
+    let mut dl: Option<Download> = None;
+    let mut last_data = Instant::now();
+    let mut tick = Instant::now();
     loop {
         app.step();
         for e in app.node.take_stream_events() {
             match e {
-                StreamEvent::Data { peer, id: i, data } if peer == card && i == id => body.extend_from_slice(&data),
-                StreamEvent::Finished { peer, id: i } if peer == card && i == id => {
-                    let nl = body.iter().position(|&b| b == b'\n').ok_or("empty answer")?;
-                    let head = String::from_utf8_lossy(&body[..nl]).to_string();
-                    let rest = &body[nl + 1..];
-                    if let Some(err) = head.strip_prefix("ERR ") {
-                        return Err(err.to_string());
+                StreamEvent::Data { peer, id: i, data } if peer == card && i == id => {
+                    last_data = Instant::now();
+                    let mut rest: &[u8] = &data;
+                    if !head.ends_with(b"\n") {
+                        let nl = rest.iter().position(|&b| b == b'\n');
+                        let take = nl.map_or(rest.len(), |n| n + 1);
+                        head.extend_from_slice(&rest[..take]);
+                        rest = &rest[take..];
+                        if head.len() > 4096 {
+                            return Err("bad answer".into());
+                        }
+                        if nl.is_none() {
+                            continue;
+                        }
+                        let h = String::from_utf8_lossy(&head[..head.len() - 1]).to_string();
+                        if let Some(err) = h.strip_prefix("ERR ") {
+                            return Err(err.to_string());
+                        }
+                        if let Some(f) = &file {
+                            let size: u64 = h.strip_prefix("OK ").and_then(|n| n.parse().ok()).ok_or("bad answer")?;
+                            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                            let base = Path::new(f).file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or("file".into());
+                            let path = free_path(&out_dir, &base);
+                            let part = path.with_extension(part_ext(&path));
+                            let fh = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+                            println!("receiving {base} ({size} bytes)");
+                            dl = Some(Download { part, path, file: fh, size, got: 0 });
+                        }
                     }
-                    match &file {
+                    match dl.as_mut() {
+                        Some(d) => {
+                            d.file.write_all(rest).map_err(|e| e.to_string())?;
+                            d.got += rest.len() as u64;
+                            if d.got > d.size {
+                                app.node.stream_reset(&card, id);
+                                return Err("sender sent more than it said".into());
+                            }
+                        }
+                        None => {
+                            listing_body.extend_from_slice(rest);
+                            if listing_body.len() > 16 << 20 {
+                                return Err("listing too long".into());
+                            }
+                        }
+                    }
+                }
+                StreamEvent::Finished { peer, id: i } if peer == card && i == id => {
+                    if !head.ends_with(b"\n") {
+                        return Err("empty answer".into());
+                    }
+                    match dl.take() {
                         None => {
                             println!("files on {who}:");
-                            for l in String::from_utf8_lossy(rest).lines() {
+                            for l in String::from_utf8_lossy(&listing_body).lines() {
                                 if let Some((size, name)) = l.split_once('\t') {
                                     println!("  {size:>12}  {name}");
                                 }
                             }
                         }
-                        Some(f) => {
-                            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-                            let base = Path::new(f).file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or("file".into());
-                            let mut path = out_dir.join(&base);
-                            let mut n = 1;
-                            while path.exists() {
-                                path = out_dir.join(format!("{n}-{base}"));
-                                n += 1;
+                        Some(mut d) => {
+                            d.file.flush().map_err(|e| e.to_string())?;
+                            if d.got != d.size {
+                                return Err(format!("only got {} of {} bytes (kept {})", d.got, d.size, d.part.display()));
                             }
-                            std::fs::write(&path, rest).map_err(|e| e.to_string())?;
+                            drop(d.file);
+                            std::fs::rename(&d.part, &d.path).map_err(|e| e.to_string())?;
                             let s = t.elapsed().as_secs_f64();
                             println!(
                                 "saved {} ({} bytes in {s:.2}s, {:.1} MB/s)",
-                                path.display(),
-                                rest.len(),
-                                rest.len() as f64 / 1e6 / s.max(0.001)
+                                d.path.display(),
+                                d.got,
+                                d.got as f64 / 1e6 / s.max(0.001)
                             );
                         }
                     }
                     return Ok(());
                 }
-                StreamEvent::Reset { peer, id: i, reason } if peer == card && i == id => return Err(format!("stopped: {reason}")),
+                StreamEvent::Reset { peer, id: i, reason } if peer == card && i == id => {
+                    return Err(format!("stopped: {reason}"));
+                }
                 _ => {}
             }
         }
-        if t.elapsed() > Duration::from_secs(600) {
-            return Err("took too long".into());
+        if let Some(d) = &dl
+            && tick.elapsed() > Duration::from_secs(2)
+        {
+            tick = Instant::now();
+            println!("  {:.0}%", 100.0 * d.got as f64 / d.size.max(1) as f64);
+        }
+        if last_data.elapsed() > Duration::from_secs(60) {
+            return Err("no data for a minute".into());
         }
     }
 }

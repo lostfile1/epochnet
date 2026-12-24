@@ -255,6 +255,12 @@ impl Streams {
         Some((s.next_seq - s.out.len() as u32, s.next_seq))
     }
 
+    /// Chunks written on our side that the peer hasn't acknowledged yet:
+    /// how much is still queued in memory for this stream.
+    pub fn backlog(&self, peer: &VerifyingKey, id: u32) -> Option<usize> {
+        Some(self.map.get(&(*peer, id))?.out.len())
+    }
+
     pub fn take_events(&mut self) -> Vec<StreamEvent> {
         std::mem::take(&mut self.events)
     }

@@ -141,7 +141,7 @@ These programs talk to epochnet directly, so they work straight over an Ethernet
 |---|---|
 | `epochnet ping <who>` | Round-trip times and loss. Every node answers, like a machine answering ping (`--count`, `--size`). |
 | `epochnet speed --serve` / `epochnet speed <who>` | A throughput test over a reliable stream, in MB/s and Mbit/s (`--mb N`). |
-| `epochnet share <folder> --name files` / `epochnet get <who> [file]` | A small file server: list a share, download from it (`--out dir`). Only plain top-level files are served; paths and hidden files are refused. |
+| `epochnet share <folder> --name files` / `epochnet get <who> [file]` | A small file server: list a share, download from it (`--out dir`). Files of any size stream to and from disk in pieces (a 700 MB file transfers with about 60 MB of memory on each end); a download goes to a `.part` file and is renamed once every byte has arrived. Only plain top-level files are served; paths and hidden files are refused. |
 | `epochnet irc-server --name chat` / `epochnet irc --server chat.ek --nick you` | IRC chat: channels, private messages, topics, names, whois. Every user's host is the start of their card, so nobody can pretend to be someone else. |
 | `epochnet irc --server chat.ek --bridge 127.0.0.1:6667` | Use a normal IRC app (irssi, HexChat, WeeChat) over epochnet: connect it to that local address. |
 
@@ -177,7 +177,7 @@ alice (irc client)                                 bob (irc client)
 
 `--tun ek0` (Linux, root) creates a network interface, so programs that know nothing about epochnet use it anyway: ping, ssh, web browsers, games, file sharing.
 
-- **Every card has fixed IP addresses,** derived from its routing ID: an IPv6 address in `fdec::/16`, and an IPv4 address in `100.64.0.0/10` for programs and systems without IPv6. Both ranges are private, so they don't clash with the internet.
+- **IP addresses exist only here.** Without `--tun` a node has no IP addresses at all and doesn't show any; with it, every card has fixed IP addresses, derived from its routing ID: an IPv6 address in `fdec::/16`, and an IPv4 address in `100.64.0.0/10` for programs and systems without IPv6. Both ranges are private, so they don't clash with the internet.
 - **Packets to those addresses travel over epochnet,** sealed end to end. They can cross UDP, raw Ethernet, or both through routers.
 - **No faking addresses.** A packet is delivered only if its source address belongs to the card that actually sent it.
 - **Unknown addresses are looked up.** Addresses come from routing IDs, so a lookup finds the owner of an address you've never seen, like ARP but across the whole network. Packets wait briefly meanwhile.
@@ -249,7 +249,7 @@ On the wire, it's Ethernet with nothing in between:
   0x0000:  0201 00ae c30a 190c ...     <- epochnet version, announce, cert...
 ```
 
-## Tested (`cargo test`, 79 tests)
+## Tested (`cargo test`, 81 tests)
 
 - **Kademlia:** bucket placement, XOR ordering, full buckets keep live contacts, refresh addresses land in the right bucket. Bounded tables in a 60-node network. Lookup then direct delivery across 40 nodes (stress-run 30× without a miss). Join retries until a late seed appears. Greedy XOR forwarding. Tables survive an epoch change. Unsolicited replies are ignored.
 - **Streams:** clean transfer, a dropped frame every 5, 15% real packet loss each way, 600 KB to a node found by lookup, 3 MB across an epoch change, unreachable peers reset, no writes after finish.
@@ -270,11 +270,13 @@ On the wire, it's Ethernet with nothing in between:
 - **Virtual interface:** addresses from cards (IPv6 and IPv4); a full-size 1,280-byte IPv6 packet crosses in pieces and reassembles intact; IPv4 packets likewise; spoofed source addresses are dropped (both families); the owner of an unknown address is found by lookup; DNS query parsing and A/AAAA answers.
 - **Apps:** every node answers ping; a reply after the request has finished (request/response over one stream); IRC protocol (registration, nickname rules, channels, private messages and errors, topic/list/who/whois, quit and nick-change announcements, the handshake standard IRC apps use); a full chat over a real epochnet network (register, join, message tagged with the sender's card, quit).
 - **Security basics:** tampered packets, replays, stale epochs, expired TTLs and strangers trying to read are all rejected.
+- **Config:** sections apply only to their command; keys load from hex or a file; key files are created owner-only and never overwritten.
 
 ## Usage
 
 ```
-cargo run --release -- keygen                 # new identity: secret + card
+cargo run --release -- init                   # a key and a starter config in ~/.config/epochnet
+cargo run --release -- keygen [--save [file]] # new identity: secret + card (or save it to a key file)
 cargo run --release -- addr <card> [secs]     # a card's address for last/this/next epoch
 cargo run --release -- demo [nodes]           # Kademlia network demo (default 200)
 cargo test
@@ -305,10 +307,27 @@ Inside a node, *who* is a name (`carol.ek`), a full card, or a few hex character
 - `/send <who> <file>` sends a file (saved on the other side under its base name, never overwriting)
 - `/claim <name>` registers a name if it's free (and says who holds it if not); `/release <name>` gives it up
 - `/whois <name>` shows the holder and lease; `/pin <name> <who>`, `/unpin <name>` and `/names` manage what names mean to you
-- `/ip <who>` shows anyone's IPv6 and IPv4 addresses
+- `/ip <who>` shows anyone's IPv6 and IPv4 addresses (only with `--tun`)
 - `/find <card>`, `/table`, `/routes`, `/card`, `/addr`, `/stats` and `/quit`
 
-Every node must use the same `--epoch` (default 300s). Use `--key` to keep your identity across restarts.
+Every node must use the same `--epoch` (default 300s). Use `--key` (the secret's hex, or a key file) to keep your identity across restarts.
+
+### Config file
+
+`epochnet init` writes a key file (readable only by you) and a starter config to `~/.config/epochnet/` (or `$XDG_CONFIG_HOME/epochnet/`). The config holds command-line options, one per line, without the dashes. Lines before any `[section]` apply to every command, and `[node]`, `[share]`, `[irc]`... apply only to that command. Options typed on the command line come after the file's: a single-value option you type wins, repeatable ones add up. `--config <file>` uses another file and `--no-config` skips it.
+
+```
+epoch 300
+peer 203.0.113.5:7700
+
+[node]
+key ~/.config/epochnet/key
+udp 0.0.0.0:7700
+name alice
+names ~/.config/epochnet/pins
+```
+
+With that, plain `epochnet node` starts with your identity and settings. Apps get a fresh identity each run unless their own section gives them a key; two programs must never use the same key at the same time.
 
 As a library:
 
@@ -332,7 +351,6 @@ loop {
 
 - **Right after a mass join** (all 200 demo nodes switching on in the same instant), an occasional lookup in the first seconds comes back empty, until neighborhoods fill in; it's fine in every later round. **Tables can also have gaps right after joining.** In a mass join some middle buckets can stay empty for a while. Lookups still succeed (widening routes around the gap), and the periodic refresh every 30s fills it. The demo only waits a few seconds, so you may see an empty bucket or two in its output.
 - **IPv4 addresses can collide.** Only 22 bits of a routing ID fit in an IPv4 address, so in a network of a few thousand nodes two cards can share one. epochnet then refuses to guess, and you use the IPv6 address or a name. IPv6 addresses carry 112 bits and don't collide.
-- **`share` reads a file into memory before sending** (up to 512 MB), and `get` keeps the download in memory until it's complete; fine for demos, not for huge files.
 - **The IRC server is a minimal one:** no channel operators, bans or modes, and no message history.
 - **The virtual interface is Linux-only** for now, and needs root (or CAP_NET_ADMIN) and the `ip` command. macOS and Windows have their own tunnel APIs.
 - **Routing IDs are stable, so they're trackable.** Anyone who sees envelopes between cables can follow one node's routing ID over time, the way IP addresses can be followed. Traffic on a single cable uses epoch addresses only. This is a deliberate trade for a stable network, in line with epochnet being an addressing layer rather than an anonymity network.

@@ -33,6 +33,13 @@ impl Node {
         self.streams.progress(peer, id)
     }
 
+    /// Bytes written to a stream but not acknowledged yet (roughly). Writers
+    /// of big data keep this small and write more as it drains, so nothing
+    /// large is ever held in memory.
+    pub fn stream_backlog(&self, peer: &VerifyingKey, id: u32) -> Option<usize> {
+        self.streams.backlog(peer, id).map(|c| c * crate::stream::CHUNK)
+    }
+
     /// Send any amount of data reliably: opens a stream, writes, finishes.
     pub fn send_bulk(&mut self, peer: &VerifyingKey, data: &[u8]) -> Result<u32, Error> {
         let id = self.open_stream(peer);
