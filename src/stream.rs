@@ -461,12 +461,12 @@ mod tests {
             now += Duration::from_millis(5);
             for (_, f) in a.poll_transmit(now) {
                 n += 1;
-                if drop_every > 0 && n % drop_every == 0 {
+                if drop_every > 0 && n.is_multiple_of(drop_every) {
                     continue;
                 }
                 for back in b.on_frame(a_id, &f, now) {
                     n += 1;
-                    if drop_every > 0 && n % drop_every == 0 {
+                    if drop_every > 0 && n.is_multiple_of(drop_every) {
                         continue;
                     }
                     a.on_frame(b_id, &back, now);

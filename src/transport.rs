@@ -285,9 +285,11 @@ pub(crate) mod mem {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
+    type Queue = VecDeque<(Vec<u8>, [u8; 6])>;
+
     pub struct Bus {
         id: u32,
-        queues: HashMap<[u8; 6], VecDeque<(Vec<u8>, [u8; 6])>>,
+        queues: HashMap<[u8; 6], Queue>,
     }
     pub type Wire = Arc<Mutex<Bus>>;
 
