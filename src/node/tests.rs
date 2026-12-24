@@ -800,3 +800,20 @@ fn stranger_cannot_read() {
     let (pkt, _) = a.seal(&b.address(), b"secret").unwrap();
     assert!(eve.handle(&pkt, a.underlay()).is_err());
 }
+
+// ------------------------------------------------------------------ fuzzing
+
+#[test]
+fn fuzz_packets_never_panic() {
+    for seed in 0..4 {
+        let mut h = super::fuzz::Harness::new(seed);
+        let s = h.run(6_000);
+        // the harness must actually get packets past authentication
+        assert!(s.accepted > s.cases / 20, "only {} of {} accepted", s.accepted, s.cases);
+    }
+}
+
+#[test]
+fn fuzz_irc_never_panics() {
+    super::fuzz::fuzz_irc(7, 20_000);
+}

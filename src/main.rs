@@ -114,6 +114,24 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("fuzz") => {
+            // hidden: hammer every packet parser with mutated valid packets
+            let cases: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or_else(rand::random);
+            println!("fuzzing {cases} cases, seed {seed} (rerun with this seed to reproduce)");
+            let t = Instant::now();
+            let mut h = epochnet::node::fuzz::Harness::new(seed);
+            let mut total = epochnet::node::fuzz::FuzzStats::default();
+            let step = (cases / 10).max(1);
+            while total.cases < cases {
+                let s = h.run(step.min(cases - total.cases));
+                total.cases += s.cases;
+                total.accepted += s.accepted;
+                println!("  {} cases, {} accepted, {:.0}/s", total.cases, total.accepted, total.cases as f64 / t.elapsed().as_secs_f64());
+            }
+            epochnet::node::fuzz::fuzz_irc(seed, cases / 10);
+            println!("no panics");
+        }
         Some("init") => {
             if let Err(e) = config::init() {
                 eprintln!("error: {e}");

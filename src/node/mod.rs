@@ -26,6 +26,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey as DhPublic, StaticSecret};
 
+#[doc(hidden)]
+pub mod fuzz;
 mod ip;
 mod lookups;
 mod registry;

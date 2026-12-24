@@ -19,3 +19,5 @@ jobs:
         run: cargo test --release
       - name: Clippy (no warnings allowed)
         run: cargo clippy --release --all-targets -- -D warnings
+      - name: Fuzz (300k mutated packets, new seed each run)
+        run: cargo run --release -- fuzz 300000

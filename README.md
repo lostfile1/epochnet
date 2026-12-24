@@ -249,7 +249,7 @@ On the wire, it's Ethernet with nothing in between:
   0x0000:  0201 00ae c30a 190c ...     <- epochnet version, announce, cert...
 ```
 
-## Tested (`cargo test`, 81 tests)
+## Tested (`cargo test`, 83 tests)
 
 - **Kademlia:** bucket placement, XOR ordering, full buckets keep live contacts, refresh addresses land in the right bucket. Bounded tables in a 60-node network. Lookup then direct delivery across 40 nodes (stress-run 30× without a miss). Join retries until a late seed appears. Greedy XOR forwarding. Tables survive an epoch change. Unsolicited replies are ignored.
 - **Streams:** clean transfer, a dropped frame every 5, 15% real packet loss each way, 600 KB to a node found by lookup, 3 MB across an epoch change, unreachable peers reset, no writes after finish.
@@ -271,6 +271,9 @@ On the wire, it's Ethernet with nothing in between:
 - **Apps:** every node answers ping; a reply after the request has finished (request/response over one stream); IRC protocol (registration, nickname rules, channels, private messages and errors, topic/list/who/whois, quit and nick-change announcements, the handshake standard IRC apps use); a full chat over a real epochnet network (register, join, message tagged with the sender's card, quit).
 - **Security basics:** tampered packets, replays, stale epochs, expired TTLs and strangers trying to read are all rejected.
 - **Config:** sections apply only to their command; keys load from hex or a file; key files are created owner-only and never overwritten.
+- **Fuzzing:** a structure-aware fuzzer builds valid packets of every kind (signed announcements, lookup replies matching real queries, payloads sealed with the real session key, nested envelopes, name operations, stream frames, IP pieces), mutates them and feeds them to a node, plus the IRC server. About half get past authentication, so the parsers behind the crypto are exercised too. 3 million cases ran without a panic; CI runs another 300,000 with a new seed on every push. Run it yourself with `epochnet fuzz [cases] [seed]`.
+
+The exact byte layout of every packet is written down in [PROTOCOL.md](PROTOCOL.md).
 
 ## Download
 
