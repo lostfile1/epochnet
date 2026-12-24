@@ -181,7 +181,7 @@ impl Harness {
         let mut p = Vec::new();
         match self.rng.gen_range(0..9) {
             0 => {
-                p.push(INNER_DGRAM);
+                p.push(if self.rng.gen_bool(0.5) { INNER_DGRAM } else { INNER_PDGRAM });
                 p.extend(self.bytes(200));
             }
             1 => {

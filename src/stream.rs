@@ -43,8 +43,8 @@ pub type StreamKey = (VerifyingKey, u32);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
-    /// The peer started a stream with us.
-    Opened { peer: VerifyingKey, id: u32 },
+    /// The peer started a stream with us, to this service port.
+    Opened { peer: VerifyingKey, id: u32, port: u16 },
     /// The next bytes of the stream, in order.
     Data { peer: VerifyingKey, id: u32, data: Vec<u8> },
     /// The peer finished sending and we have every byte.
@@ -287,7 +287,7 @@ impl Streams {
                     return vec![ack_frame(id, *final_expect, 0)]; // late retransmit: re-ack
                 }
                 let s = self.map.entry(key).or_insert_with(|| {
-                    self.events.push(StreamEvent::Opened { peer, id });
+                    self.events.push(StreamEvent::Opened { peer, id, port: 0 });
                     Stream::new(now)
                 });
                 s.last_activity = now;

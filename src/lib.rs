@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use x25519_dalek::{PublicKey as DhPublic, StaticSecret};
 
 pub mod kad;
+pub mod net;
 pub mod names;
 pub mod node;
 pub mod stream;
@@ -26,11 +27,13 @@ pub mod transport;
 #[cfg(target_os = "linux")]
 pub mod tun;
 pub mod dns;
+#[cfg(unix)]
+pub mod daemon;
 pub mod irc;
 pub use node::*;
 pub use transport::*;
 
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// How many epochs either side of "now" we accept (covers clock skew and
 /// packets in flight across a boundary).
 pub const GRACE: u64 = 1;

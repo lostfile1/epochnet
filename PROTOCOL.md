@@ -1,4 +1,4 @@
-# epochnet wire protocol, version 2
+# epochnet wire protocol, version 3
 
 This describes every byte epochnet puts on the wire, precisely enough to write
 another implementation or a packet decoder. The Rust code in `src/` is the
@@ -84,12 +84,12 @@ accepted, checking only after the tag verifies.
 Every packet starts with:
 
 ```
-0  1  version   = 2
+0  1  version   = 3
 1  1  type
 ```
 
 Most types then have a ttl byte at offset 2. A receiver drops packets whose
-version isn't 2, and packets shorter than 3 bytes.
+version isn't 3, and packets shorter than 3 bytes.
 
 | type | Name | Section |
 |---|---|---|
@@ -236,7 +236,8 @@ The first byte of the decrypted payload says what it is:
 
 | byte | Name | Rest |
 |---|---|---|
-| 0x00 | DGRAM | application datagram bytes |
+| 0x00 | DGRAM | application datagram bytes (to the default port, 0) |
+| 0x01 | PDGRAM | dst port u16 ‖ src port u16 ‖ datagram bytes: a datagram to a service port |
 | 0x10 | STREAM | a stream frame (§5.1) |
 | 0x20 | NAME_OP | a name operation (§6.1), which must come from the card it names |
 | 0x21 | REPLICA | a name state (§6.2): a storer handing a record over at the epoch change |
@@ -246,10 +247,18 @@ The first byte of the decrypted payload says what it is:
 
 Unknown inner types are dropped.
 
+
 ### 5.1 Stream frames
 
 Streams are reliable, ordered byte streams. Each one is identified by
 (peer card, u32 stream id), and data is sent in chunks of up to 1000 bytes.
+
+**Ports.** The first two bytes of every stream are the service port it is
+for (u16), the way a TCP connection names a port. The receiving node takes
+them off and hands the stream to whatever listens on that port, or resets it
+if nothing does. Well-known ports: 0 (default: `epochnet node` chat and
+files), 21 (files), 5201 (speed test), 6667 (IRC). Version 2 had no port
+header, which is why the version number went up.
 
 ```
 DATA  0x01 (| 0x80 if this chunk ends the stream)

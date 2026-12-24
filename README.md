@@ -135,7 +135,7 @@ dave> /claim carol
 
 ## Apps that run natively on epochnet (no IP anywhere)
 
-These programs talk to epochnet directly, so they work straight over an Ethernet cable with `--raw` and no IP stack involved at all. Each runs its own node and takes the same network options as `epochnet node` (`--raw`, `--udp`, `--peer`, `--name`, …). "Who" is a name like `files.ek` or a full card.
+These programs talk to epochnet directly, so they work straight over an Ethernet cable with `--raw` and no IP stack involved at all. If the machine's daemon is running (next section), they use it. Otherwise, or given any network option (`--raw`, `--udp`, `--peer`, `--key`, or `--own-node`), each runs a node of its own. "Who" is a name like `files.ek` or a full card.
 
 | Command | What it does |
 |---|---|
@@ -172,6 +172,23 @@ alice (irc client)                                 bob (irc client)
 ```
 
 `hexuser` was a plain IRC connection through `--bridge`, doing exactly what irssi or HexChat does. Those speeds come from a virtual switch on a shared two-core test machine; real hardware should do better.
+
+## One node per machine: the daemon and service ports
+
+Like TCP and UDP, epochnet has **ports**: every stream starts with the 16-bit port it's for, and datagrams can carry a port too, so one node can run many services. The built-in apps use 21 (files), 5201 (speed), 6667 (IRC), and 0 for `epochnet node`'s chat and `/send`. A stream to a port nobody serves is refused.
+
+`epochnet daemon` runs the machine's node in the background (same network options as `epochnet node`) and listens on a Unix socket, `$XDG_RUNTIME_DIR/epochnet.sock` or `/tmp/epochnet-<uid>.sock`, readable only by you. Programs connect to it instead of running their own node, so they all share one identity, one routing table and one set of names:
+
+```
+epochnet daemon --peer 203.0.113.5:7700        # or --raw all, --udp ..., from the config's [daemon] section
+epochnet share ~/Public --name files           # these now go through the daemon:
+epochnet irc-server --name chat                #   one card, both names, two services
+epochnet get files.ek photo.jpg
+```
+
+A program `listen`s on the ports it serves and gets only the streams and datagrams for those ports; one program per port. When it exits, its streams are reset, its ports are freed, and the names it claimed are released. A real run: two daemons standing in for two machines. A file share, an IRC server and a speed server shared one daemon's node. Through the other daemon, a 50 MB download (checksum matched), ping, a speed test and IRC chat all worked.
+
+**Writing your own program.** Code against the `epochnet::net::Net` trait. `epochnet::daemon::Client::connect(&default_socket())` gives you one that uses the daemon, and `epochnet::net::Local::new(node)` one with its own node. Both offer the same calls: `listen`, `reach` (a name or card), `open`, `write`, `finish`, `reset`, `backlog`, `send_dgram`, `ping`, `claim`, `release`, and events for streams, datagrams, echoes and claims. The socket protocol is documented at the top of `src/daemon.rs`, so programs in other languages can speak it directly.
 
 ## Virtual network interface: ordinary programs over epochnet
 
@@ -249,7 +266,7 @@ On the wire, it's Ethernet with nothing in between:
   0x0000:  0201 00ae c30a 190c ...     <- epochnet version, announce, cert...
 ```
 
-## Tested (`cargo test`, 83 tests)
+## Tested (`cargo test`, 84 tests)
 
 - **Kademlia:** bucket placement, XOR ordering, full buckets keep live contacts, refresh addresses land in the right bucket. Bounded tables in a 60-node network. Lookup then direct delivery across 40 nodes (stress-run 30× without a miss). Join retries until a late seed appears. Greedy XOR forwarding. Tables survive an epoch change. Unsolicited replies are ignored.
 - **Streams:** clean transfer, a dropped frame every 5, 15% real packet loss each way, 600 KB to a node found by lookup, 3 MB across an epoch change, unreachable peers reset, no writes after finish.
@@ -274,6 +291,7 @@ On the wire, it's Ethernet with nothing in between:
 - **Fuzzing:** a structure-aware fuzzer builds valid packets of every kind (signed announcements, lookup replies matching real queries, payloads sealed with the real session key, nested envelopes, name operations, stream frames, IP pieces), mutates them and feeds them to a node, plus the IRC server. About half get past authentication, so the parsers behind the crypto are exercised too. 3 million cases ran without a panic; CI runs another 300,000 with a new seed on every push. Run it yourself with `epochnet fuzz [cases] [seed]`.
 
 The exact byte layout of every packet is written down in [PROTOCOL.md](PROTOCOL.md).
+- **Daemon and ports:** two programs on one daemon can't take the same port; a stream to a port nobody serves is refused; streams both ways between a daemon program and a standalone node; a datagram reaches the program on its port with the sender's port; ping through the daemon; a name claimed by a program resolves to the daemon's card; ports are freed when a program exits; a second daemon on the same socket is refused; the socket is removed on exit. The IRC test runs over the same `Net` interface.
 
 ## Watching it in Wireshark
 
@@ -381,7 +399,9 @@ loop {
 - **Sybil and eclipse attacks.** Anyone can make keys, so a lot of fake nodes can crowd a region of the table. Certs stop them from impersonating real cards, but not from dropping lookups. S/Kademlia-style disjoint lookup paths would help.
 - **The route cache** (certs picked up while answering lookups) is capped at 4,096 entries and cleared each epoch. The table itself stays small.
 - **Single packets top out** around 1,300 bytes; anything larger should go as a stream. The CLI does this automatically.
-- **The CLI keeps a whole incoming file in memory** until it finishes. That's fine for experimenting; huge files want streaming to disk.
+- **`epochnet node`'s `/send` keeps a whole incoming file in memory** until it finishes. `share`/`get` stream to disk; use them for big files.
+- **The daemon has no `--tun` yet.** Run `epochnet node --tun` for the virtual interface. That's a second node with its own card next to the daemon.
+- **Protocol version 3** (ports) doesn't talk to version 2 builds; update every machine together.
 - **Streams have no receiver-driven flow control** beyond a 4,096-chunk buffer (about 4.5 MB). A fast sender to a slow app can fill it.
 - **Names: the first look-up is trust on first use.** Pins protect you after that. A brand-new name in the seconds after it's claimed is the easiest to dispute, because fewer storers have it yet.
 - **Leases are counted in epochs** (288), so with a longer `--epoch` a lease lasts longer. Claim and renewal work are constants in `names.rs` (`CLAIM_BITS`, `RENEW_BITS`), tuned for one desktop CPU.

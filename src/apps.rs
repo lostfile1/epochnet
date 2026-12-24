@@ -5,6 +5,7 @@
 //! `epochnet node` (--udp, --peer, --raw, --epoch, --key, --name).
 
 use epochnet::irc;
+use epochnet::net::{Local, Net, NetEvent, ports};
 use epochnet::stream::StreamEvent;
 use epochnet::*;
 use std::collections::HashMap;
@@ -12,17 +13,17 @@ use std::io::{BufRead, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 type Card = ed25519_dalek::VerifyingKey;
 type Res<T> = Result<T, String>;
 
 pub struct App {
-    pub node: Node,
+    pub net: Box<dyn Net>,
     opts: HashMap<String, String>,
     flags: Vec<String>,
     pub args: Vec<String>,
+    events: Vec<NetEvent>,
 }
 
 fn short(c: &Card) -> String {
@@ -31,7 +32,9 @@ fn short(c: &Card) -> String {
 
 impl App {
     /// Parse network options plus this app's own (`with_value` take a value,
-    /// `flags` don't), start the node and wait until it has joined.
+    /// `flags` don't) and get onto the network: through the machine's daemon
+    /// if one is running and no network options were given, otherwise with a
+    /// node of our own, waiting until it has joined.
     pub fn start(args: &[String], with_value: &[&str], flags: &[&str]) -> Res<App> {
         let mut udp = None;
         let mut peers = Vec::new();
@@ -39,6 +42,9 @@ impl App {
         let mut secs = 300;
         let mut key = None;
         let mut claims = Vec::new();
+        let mut socket: Option<PathBuf> = None;
+        let mut own_node = false;
+        let mut wait_join = true;
         let (mut opts, mut fl, mut pos) = (HashMap::new(), Vec::new(), Vec::new());
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -50,6 +56,9 @@ impl App {
                 "--epoch" => secs = val()?.parse().map_err(|_| "--epoch takes seconds")?,
                 "--key" => key = Some(val()?),
                 "--name" => claims.push(val()?),
+                "--socket" => socket = Some(PathBuf::from(val()?)),
+                "--own-node" => own_node = true,
+                "--no-join-wait" => wait_join = false, // the daemon may be the first node
                 f if flags.contains(&f) => fl.push(f.to_string()),
                 o if with_value.contains(&o) => {
                     opts.insert(o.to_string(), val()?);
@@ -58,6 +67,24 @@ impl App {
                 p => pos.push(p.to_string()),
             }
         }
+        let wants_own = own_node || udp.is_some() || !peers.is_empty() || !raws.is_empty() || key.is_some();
+        #[cfg(unix)]
+        if !wants_own {
+            let path = socket.clone().unwrap_or_else(epochnet::daemon::default_socket);
+            match epochnet::daemon::Client::connect(&path) {
+                Ok(c) => {
+                    println!("using the epochnet daemon ({}), card {}", path.display(), short(&c.card()));
+                    let mut app = App { net: Box::new(c), opts, flags: fl, args: pos, events: Vec::new() };
+                    for c in &claims {
+                        app.net.claim(c)?;
+                    }
+                    return Ok(app);
+                }
+                Err(e) if socket.is_some() => return Err(format!("daemon at {}: {e}", path.display())),
+                Err(_) => {} // no daemon: run our own node
+            }
+        }
+        let _ = socket;
         let identity = crate::config::load_identity(key.as_deref())?;
         let mut node = Node::new(identity, Clock::new(secs));
         if udp.is_some() || !peers.is_empty() {
@@ -79,8 +106,12 @@ impl App {
                 ));
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        if !raws.is_empty() {
+            return Err("raw mode is Linux-only for now".into());
+        }
         if node.links().is_empty() {
-            return Err("give a network: --raw <iface> (Ethernet, no IP) or --udp/--peer".into());
+            return Err("give a network: --raw <iface> (Ethernet, no IP) or --udp/--peer, or start `epochnet daemon`".into());
         }
         for c in &claims {
             node.claim_name(c).map_err(|_| format!("{c}: names are a-z, 0-9 and '-'"))?;
@@ -90,12 +121,15 @@ impl App {
             println!("link  {l}");
         }
         node.announce().map_err(|e| e.to_string())?;
-        let mut app = App { node, opts, flags: fl, args: pos };
+        let mut local = Local::new(node);
+        if !wait_join {
+            return Ok(App { net: Box::new(local), opts, flags: fl, args: pos, events: Vec::new() });
+        }
         print!("joining...");
         let _ = std::io::stdout().flush();
         let t = Instant::now();
-        while app.node.table_size() == 0 {
-            app.step();
+        while local.node.table_size() == 0 {
+            local.step();
             if t.elapsed() > Duration::from_secs(20) {
                 println!();
                 return Err("nobody answered: check the cable / --peer, and that another node is running".into());
@@ -104,10 +138,10 @@ impl App {
         // a moment for neighbours and any name claims to settle
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(800) {
-            app.step();
+            local.step();
         }
-        println!(" joined ({} neighbours)", app.node.table_size());
-        Ok(app)
+        println!(" joined ({} neighbours)", local.node.table_size());
+        Ok(App { net: Box::new(local), opts, flags: fl, args: pos, events: Vec::new() })
     }
 
     pub fn opt(&self, name: &str) -> Option<&str> {
@@ -117,57 +151,53 @@ impl App {
         self.flags.iter().any(|f| f == name)
     }
 
-    /// One turn of the network: keeps the node alive, reports name claims.
-    pub fn step(&mut self) -> Vec<Received> {
-        let _ = self.node.tick();
-        let got = self.node.poll().unwrap_or_default();
-        for r in self.node.take_claim_results() {
-            match r {
-                ClaimResult::Held { name, .. } => println!("  you hold {name}.ek"),
-                ClaimResult::Taken { name, holder, .. } => println!("! {name}.ek is taken by {}", short(&holder)),
-                ClaimResult::Lost { name, .. } => println!("! lost {name}.ek to a competing claim"),
-                ClaimResult::Released { .. } => {}
+    /// One turn of the network: keeps things moving, reports name claims.
+    pub fn step(&mut self) {
+        self.net.step();
+        for e in self.net.take_events() {
+            match e {
+                NetEvent::Claim(r) => match r {
+                    ClaimResult::Held { name, .. } => println!("  you hold {name}.ek"),
+                    ClaimResult::Taken { name, holder, .. } => println!("! {name}.ek is taken by {}", short(&holder)),
+                    ClaimResult::Lost { name, .. } => println!("! lost {name}.ek to a competing claim"),
+                    ClaimResult::Released { .. } => {}
+                },
+                e => self.events.push(e),
             }
         }
-        sleep(Duration::from_millis(1));
-        got
     }
 
-    /// A card from "name.ek" or a full card, and make sure we can reach it.
+    /// Stream events since the last call.
+    pub fn streams(&mut self) -> Vec<StreamEvent> {
+        let (streams, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.events).into_iter().partition(|e| matches!(e, NetEvent::Stream(_)));
+        self.events = rest;
+        streams
+            .into_iter()
+            .filter_map(|e| match e {
+                NetEvent::Stream(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Echo replies since the last call.
+    pub fn echoes(&mut self) -> Vec<EchoReply> {
+        let mut out = Vec::new();
+        self.events.retain(|e| match e {
+            NetEvent::Echo(r) => {
+                out.push(r.clone());
+                false
+            }
+            _ => true,
+        });
+        // nobody here reads datagrams: don't let them pile up
+        self.events.retain(|e| !matches!(e, NetEvent::Dgram(_)));
+        out
+    }
+
     pub fn reach(&mut self, who: &str) -> Res<Card> {
-        let card = if let Some(name) = who.strip_suffix(".ek") {
-            self.node.resolve_name(name).map_err(|_| format!("{who} isn't a valid name"))?;
-            let t = Instant::now();
-            loop {
-                self.step();
-                if let Some(r) = self.node.take_name_results().into_iter().find(|r| r.name == name) {
-                    match r.holder {
-                        Some(c) => break c,
-                        None if t.elapsed() < Duration::from_secs(15) => {
-                            sleep(Duration::from_millis(500)); // maybe it's still being claimed
-                            let _ = self.node.resolve_name(name);
-                        }
-                        None => return Err(format!("nobody holds {who}")),
-                    }
-                }
-                if t.elapsed() > Duration::from_secs(20) {
-                    return Err(format!("no answer about {who}"));
-                }
-            }
-        } else {
-            parse_card(who).map_err(|_| format!("{who}: give a name like files.ek or a full card"))?
-        };
-        if self.node.resolve(&card).is_none() {
-            self.node.find(&card);
-            let t = Instant::now();
-            while self.node.resolve(&card).is_none() {
-                self.step();
-                if t.elapsed() > Duration::from_secs(15) {
-                    return Err(format!("can't find {who} on the network"));
-                }
-            }
-        }
-        Ok(card)
+        self.net.reach(who)
     }
 }
 
@@ -199,14 +229,14 @@ pub fn ping(args: &[String]) -> Res<()> {
     let mut last = Instant::now();
     while seq < count || last.elapsed() < Duration::from_secs(2) {
         if seq < count && Instant::now() >= next {
-            app.node.ping(&card, seq, size).map_err(|e| e.to_string())?;
+            app.net.ping(&card, seq, size)?;
             sent.insert(seq, Instant::now());
             seq += 1;
             next += Duration::from_secs(1);
             last = Instant::now();
         }
         app.step();
-        for r in app.node.take_echo_replies() {
+        for r in app.echoes() {
             if let Some(t) = sent.remove(&r.id) {
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 rtts.push(ms);
@@ -233,13 +263,14 @@ const SPEED_MAGIC: &[u8] = b"EPSPEED\n";
 pub fn speed(args: &[String]) -> Res<()> {
     let mut app = App::start(args, &["--mb"], &["--serve"])?;
     if app.flag("--serve") {
+        app.net.listen(ports::SPEED)?;
         println!("speed test server ready; run: epochnet speed <this name or card>");
         let mut runs: HashMap<(Card, u32), (Instant, usize)> = HashMap::new();
         loop {
             app.step();
-            for e in app.node.take_stream_events() {
+            for e in app.streams() {
                 match e {
-                    StreamEvent::Opened { peer, id } => {
+                    StreamEvent::Opened { peer, id, .. } => {
                         runs.insert((peer, id), (Instant::now(), 0));
                         println!("  test from {} started", short(&peer));
                     }
@@ -249,7 +280,7 @@ pub fn speed(args: &[String]) -> Res<()> {
                         }
                     }
                     StreamEvent::Finished { peer, id } => {
-                        let _ = app.node.stream_finish(&peer, id);
+                        let _ = app.net.finish(&peer, id);
                         if let Some((t, n)) = runs.remove(&(peer, id)) {
                             let s = t.elapsed().as_secs_f64();
                             let mb = n.saturating_sub(SPEED_MAGIC.len()) as f64 / 1e6;
@@ -272,11 +303,14 @@ pub fn speed(args: &[String]) -> Res<()> {
     let mut data = SPEED_MAGIC.to_vec();
     data.extend((0..mb * 1_000_000).map(|i| (i % 251) as u8));
     let t = Instant::now();
-    let id = app.node.send_bulk(&card, &data).map_err(|e| e.to_string())?;
+    let id = app.net.open(&card, ports::SPEED)?;
+    app.net.write(&card, id, &data)?;
+    app.net.finish(&card, id)?;
+    drop(data);
     let mut tick = Instant::now();
     loop {
         app.step();
-        for e in app.node.take_stream_events() {
+        for e in app.streams() {
             match e {
                 StreamEvent::Delivered { id: i, .. } if i == id => {
                     let s = t.elapsed().as_secs_f64();
@@ -290,8 +324,9 @@ pub fn speed(args: &[String]) -> Res<()> {
         }
         if tick.elapsed() > Duration::from_secs(1) {
             tick = Instant::now();
-            if let Some((done, total)) = app.node.stream_progress(&card, id) {
-                println!("  {:.0}%", 100.0 * done as f64 / total.max(1) as f64);
+            if let Some(left) = app.net.backlog(&card, id) {
+                let total = (mb * 1_000_000) as f64;
+                println!("  {:.0}%", 100.0 * (1.0 - left as f64 / total).max(0.0));
             }
         }
     }
@@ -345,15 +380,16 @@ pub fn share(args: &[String]) -> Res<()> {
     if !dir.is_dir() {
         return Err(format!("{} isn't a folder", dir.display()));
     }
+    app.net.listen(ports::FILES)?;
     println!("sharing {} (top-level files only); others run: epochnet get <this name or card> [file]", dir.display());
     let mut reqs: HashMap<(Card, u32), irc::LineBuf> = HashMap::new();
     let mut uploads: HashMap<(Card, u32), Upload> = HashMap::new();
     let mut piece = vec![0u8; SHARE_PIECE];
     loop {
         app.step();
-        for e in app.node.take_stream_events() {
+        for e in app.streams() {
             match e {
-                StreamEvent::Opened { peer, id } => {
+                StreamEvent::Opened { peer, id, .. } => {
                     reqs.insert((peer, id), irc::LineBuf::default());
                 }
                 StreamEvent::Data { peer, id, data } => {
@@ -382,9 +418,9 @@ pub fn share(args: &[String]) -> Res<()> {
                         }
                         _ => "ERR say LIST or GET <file>\n".into(),
                     };
-                    let _ = app.node.stream_write(&peer, id, reply.as_bytes());
+                    let _ = app.net.write(&peer, id, reply.as_bytes());
                     if !uploads.contains_key(&(peer, id)) {
-                        let _ = app.node.stream_finish(&peer, id);
+                        let _ = app.net.finish(&peer, id);
                     }
                 }
                 StreamEvent::Reset { peer, id, .. } => {
@@ -402,25 +438,25 @@ pub fn share(args: &[String]) -> Res<()> {
         // top up every running upload whose backlog has drained
         let mut done = Vec::new();
         for (&(peer, id), up) in uploads.iter_mut() {
-            while app.node.stream_backlog(&peer, id).is_some_and(|b| b < SHARE_BACKLOG) && up.left > 0 {
+            while app.net.backlog(&peer, id).is_some_and(|b| b < SHARE_BACKLOG) && up.left > 0 {
                 let want = up.left.min(SHARE_PIECE as u64) as usize;
                 match up.file.read(&mut piece[..want]) {
                     Ok(0) | Err(_) => {
                         // file shrank or broke under us: stop rather than send short
-                        app.node.stream_reset(&peer, id);
+                        app.net.reset(&peer, id);
                         up.left = 0;
                         break;
                     }
                     Ok(n) => {
-                        let _ = app.node.stream_write(&peer, id, &piece[..n]);
+                        let _ = app.net.write(&peer, id, &piece[..n]);
                         up.left -= n as u64;
                     }
                 }
             }
             if up.left == 0 {
-                let _ = app.node.stream_finish(&peer, id);
+                let _ = app.net.finish(&peer, id);
                 done.push((peer, id));
-            } else if app.node.stream_backlog(&peer, id).is_none() {
+            } else if app.net.backlog(&peer, id).is_none() {
                 done.push((peer, id)); // stream went away
             }
         }
@@ -467,9 +503,9 @@ pub fn get(args: &[String]) -> Res<()> {
         Some(f) => format!("GET {f}\n"),
         None => "LIST\n".into(),
     };
-    let id = app.node.open_stream(&card);
-    app.node.stream_write(&card, id, request.as_bytes()).map_err(|e| e.to_string())?;
-    app.node.stream_finish(&card, id).map_err(|e| e.to_string())?;
+    let id = app.net.open(&card, ports::FILES)?;
+    app.net.write(&card, id, request.as_bytes())?;
+    app.net.finish(&card, id)?;
     let t = Instant::now();
     let mut head: Vec<u8> = Vec::new(); // until the first newline
     let mut listing_body: Vec<u8> = Vec::new();
@@ -478,7 +514,7 @@ pub fn get(args: &[String]) -> Res<()> {
     let mut tick = Instant::now();
     loop {
         app.step();
-        for e in app.node.take_stream_events() {
+        for e in app.streams() {
             match e {
                 StreamEvent::Data { peer, id: i, data } if peer == card && i == id => {
                     last_data = Instant::now();
@@ -514,7 +550,7 @@ pub fn get(args: &[String]) -> Res<()> {
                             d.file.write_all(rest).map_err(|e| e.to_string())?;
                             d.got += rest.len() as u64;
                             if d.got > d.size {
-                                app.node.stream_reset(&card, id);
+                                app.net.reset(&card, id);
                                 return Err("sender sent more than it said".into());
                             }
                         }
@@ -584,12 +620,13 @@ pub fn irc_server(args: &[String]) -> Res<()> {
     }
     let name = args.iter().position(|a| a == "--name").map(|i| args[i + 1].clone()).unwrap_or("chat".into());
     let mut app = App::start(&args, &[], &[])?;
+    app.net.listen(ports::IRC)?;
     let mut host = irc::Host::new(&format!("{name}.ek"));
     println!("IRC server {name}.ek running. Join with: epochnet irc --server {name}.ek --nick <you>");
     loop {
         app.step();
-        let ev = app.node.take_stream_events();
-        for l in host.on_events(&mut app.node, ev) {
+        let ev = app.streams();
+        for l in host.on_events(app.net.as_mut(), ev) {
             println!("{l}  ({} connected)", host.connections());
         }
     }
@@ -637,18 +674,18 @@ pub fn irc_client(args: &[String]) -> Res<()> {
     if let Some(addr) = app.opt("--bridge").map(str::to_string) {
         return irc_bridge(app, card, &addr);
     }
-    let mut nick = app.opt("--nick").map(str::to_string).unwrap_or_else(|| format!("user{}", &short(&app.node.public())[..4]));
-    let mut client = irc::Client::connect(&mut app.node, &card, &nick).map_err(|e| e.to_string())?;
+    let mut nick = app.opt("--nick").map(str::to_string).unwrap_or_else(|| format!("user{}", &short(&app.net.card())[..4]));
+    let mut client = irc::Client::connect(app.net.as_mut(), &card, &nick)?;
     let mut current = app.opt("--channel").map(str::to_string);
     if let Some(c) = &current {
-        client.send(&mut app.node, &format!("JOIN {c}")).map_err(|e| e.to_string())?;
+        client.send(app.net.as_mut(), &format!("JOIN {c}"))?;
     }
     println!("connected to {server}. Type /help for commands.");
     let input = stdin_lines();
     loop {
         app.step();
-        let ev = app.node.take_stream_events();
-        let (lines, alive) = client.on_events(&mut app.node, &ev);
+        let ev = app.streams();
+        let (lines, alive) = client.on_events(app.net.as_mut(), &ev);
         for l in lines {
             if let Some(s) = show(&l, &nick) {
                 println!("{s}");
@@ -668,7 +705,7 @@ pub fn irc_client(args: &[String]) -> Res<()> {
             let line = line.trim();
             let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
             let send = |app: &mut App, client: &irc::Client, l: &str| {
-                let _ = client.send(&mut app.node, l);
+                let _ = client.send(app.net.as_mut(), l);
             };
             match cmd {
                 "" => {}
@@ -702,7 +739,7 @@ pub fn irc_client(args: &[String]) -> Res<()> {
                 "/raw" => send(&mut app, &client, rest),
                 "/quit" => {
                     send(&mut app, &client, &format!("QUIT :{}", if rest.is_empty() { "bye" } else { rest }));
-                    let _ = app.node.stream_finish(&client.server, client.id);
+                    let _ = app.net.finish(&client.server, client.id);
                     let t = Instant::now();
                     while t.elapsed() < Duration::from_millis(500) {
                         app.step();
@@ -734,11 +771,11 @@ fn irc_bridge(mut app: App, card: Card, addr: &str) -> Res<()> {
         app.step();
         while let Ok((s, from)) = listener.accept() {
             let _ = s.set_nonblocking(true);
-            let id = app.node.open_stream(&card);
+            let Ok(id) = app.net.open(&card, ports::IRC) else { continue };
             println!("  IRC app connected from {from}");
             conns.push((s, id));
         }
-        for e in app.node.take_stream_events() {
+        for e in app.streams() {
             match e {
                 StreamEvent::Data { peer, id, data } if peer == card => {
                     if let Some((s, _)) = conns.iter_mut().find(|(_, i)| *i == id) {
@@ -763,16 +800,74 @@ fn irc_bridge(mut app: App, card: Card, addr: &str) -> Res<()> {
             match s.read(&mut buf) {
                 Ok(0) => closed.push(*id),
                 Ok(n) => {
-                    let _ = app.node.stream_write(&card, *id, &buf[..n]);
+                    let _ = app.net.write(&card, *id, &buf[..n]);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(_) => closed.push(*id),
             }
         }
         for id in closed {
-            let _ = app.node.stream_finish(&card, id);
+            let _ = app.net.finish(&card, id);
             conns.retain(|(_, i)| *i != id);
             println!("  IRC app disconnected");
         }
     }
+}
+
+// ---------------------------------------------------------------- daemon
+
+/// `epochnet daemon`: run the machine's node and serve programs on a socket.
+#[cfg(unix)]
+pub fn daemon(args: &[String]) -> Res<()> {
+    let mut socket = epochnet::daemon::default_socket();
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--socket" => socket = PathBuf::from(it.next().ok_or("--socket needs a path")?),
+            _ => rest.push(a.clone()),
+        }
+    }
+    // build the node exactly as a standalone app would, then hand it over
+    rest.push("--own-node".into());
+    rest.push("--no-join-wait".into());
+    let app = App::start(&rest, &[], &[])?;
+    if !app.args.is_empty() {
+        return Err(format!("unexpected {}", app.args.join(" ")));
+    }
+    let local = app.net.into_local().ok_or("internal: expected a local node")?;
+    let mut srv = epochnet::daemon::Server::bind(local.node, &socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    println!("daemon ready on {}; programs on this machine now share this node", socket.display());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        // On Ctrl-C / kill, stop cleanly so the socket is removed: block the
+        // signals everywhere and wait for them in one thread.
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+        let _ = std::thread::spawn(move || {
+            unsafe {
+                let mut sig = 0;
+                libc::sigwait(&set, &mut sig);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    let mut last = srv.clients();
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        for l in srv.step() {
+            println!("{l}");
+        }
+        if srv.clients() != last {
+            last = srv.clients();
+            println!("  {last} program(s) connected");
+        }
+    }
+    println!("stopping");
+    Ok(())
 }

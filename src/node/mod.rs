@@ -52,6 +52,8 @@ const ENV_HDR: usize = 3 + 16 + 16;
 
 /// First byte inside a sealed payload: what the rest is.
 const INNER_DGRAM: u8 = 0x00;
+/// A datagram to a port: dst port (u16) ‖ src port (u16) ‖ data.
+const INNER_PDGRAM: u8 = 0x01;
 const INNER_STREAM: u8 = 0x10;
 /// A fresh registry operation, straight from the card it concerns.
 const INNER_NAME_OP: u8 = 0x20;
@@ -96,6 +98,10 @@ pub struct Received {
     pub hops: u8,
     /// It came through routers in routed envelopes (hop count not tracked).
     pub routed: bool,
+    /// The port it was sent to, and the sender's port for replies (both 0
+    /// for plain datagrams).
+    pub port: u16,
+    pub src_port: u16,
     pub data: Vec<u8>,
 }
 
@@ -231,6 +237,8 @@ pub struct Node {
     last_refresh: Instant,
     pub stats: Stats,
     streams: Streams,
+    /// Incoming streams whose 2-byte port header hasn't fully arrived yet.
+    stream_hdr: HashMap<(VerifyingKey, u32), Vec<u8>>,
     /// Our registrations.
     owned: HashMap<String, NameState>,
     /// Names to claim once we have contacts.
@@ -352,6 +360,7 @@ impl Node {
             last_refresh: Instant::now(),
             stats: Stats::default(),
             streams: Streams::default(),
+            stream_hdr: HashMap::new(),
             owned: HashMap::new(),
             pending_claims: Vec::new(),
             name_store: HashMap::new(),
@@ -750,10 +759,29 @@ impl Node {
     /// Send to an identity, looking it up first if needed. Delivery happens
     /// during later `poll` calls; failures show up in `take_failed`.
     pub fn send(&mut self, identity: &VerifyingKey, data: &[u8]) -> Result<(), Error> {
-        if self.resolve(identity).is_some() {
-            return self.send_to_identity(identity, data).map(|_| ());
+        let mut inner = Vec::with_capacity(data.len() + 1);
+        inner.push(INNER_DGRAM);
+        inner.extend_from_slice(data);
+        self.send_inner(identity, inner)
+    }
+
+    /// Send a datagram to a service port on a card (looked up first if need
+    /// be). `src_port` is where replies should go.
+    pub fn send_port(&mut self, identity: &VerifyingKey, port: u16, src_port: u16, data: &[u8]) -> Result<(), Error> {
+        let mut inner = Vec::with_capacity(data.len() + 5);
+        inner.push(INNER_PDGRAM);
+        inner.extend_from_slice(&port.to_be_bytes());
+        inner.extend_from_slice(&src_port.to_be_bytes());
+        inner.extend_from_slice(data);
+        self.send_inner(identity, inner)
+    }
+
+    fn send_inner(&mut self, identity: &VerifyingKey, inner: Vec<u8>) -> Result<(), Error> {
+        if let Some(dst) = self.resolve(identity) {
+            let (pkt, via) = self.seal_raw(&dst, &inner)?;
+            return self.send_link(&via, &pkt);
         }
-        self.outbox.push(Pending { to: *identity, data: data.to_vec(), since: Instant::now() });
+        self.outbox.push(Pending { to: *identity, data: inner, since: Instant::now() });
         self.find(identity);
         Ok(())
     }
@@ -762,7 +790,11 @@ impl Node {
         for p in std::mem::take(&mut self.outbox) {
             let target = epoch_address(&p.to, self.current);
             if self.routes.contains_key(&target) {
-                let _ = self.send_to_identity(&p.to, &p.data);
+                if let Some(dst) = self.resolve(&p.to)
+                    && let Ok((pkt, via)) = self.seal_raw(&dst, &p.data)
+                {
+                    let _ = self.send_link(&via, &pkt);
+                }
             } else if p.since.elapsed() > SEND_TIMEOUT
                 || !self.lookups.contains_key(&(routing_id(&p.to), LookupKind::Find))
             {
@@ -1023,7 +1055,20 @@ impl Node {
                 epoch,
                 hops: MAX_HOPS - ttl,
                 routed: from.is_routed(),
+                port: 0,
+                src_port: 0,
                 data: data[1..].to_vec(),
+            })),
+            Some(&INNER_PDGRAM) if data.len() >= 5 => Ok(Some(Received {
+                from: identity,
+                from_addr: src,
+                to_addr: dst,
+                epoch,
+                hops: MAX_HOPS - ttl,
+                routed: from.is_routed(),
+                port: u16::from_be_bytes([data[1], data[2]]),
+                src_port: u16::from_be_bytes([data[3], data[4]]),
+                data: data[5..].to_vec(),
             })),
             Some(&INNER_STREAM) => {
                 for back in self.streams.on_frame(identity, &data[1..], Instant::now()) {

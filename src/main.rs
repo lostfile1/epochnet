@@ -21,7 +21,12 @@ fn usage() {
   epochnet demo [nodes]              network from one seed: lookups, names, a bulk transfer
   epochnet node [options]            run a node (chat from stdin, or relay only)
 
-apps that run natively on epochnet (each takes the same network options as node):
+  epochnet daemon [options]          one node for the whole machine: the apps below use it
+                                     automatically (same network options as node, plus
+                                     --socket <path>)
+
+apps that run natively on epochnet. With a daemon running they share its node;
+otherwise (or with --own-node, or any network option) each runs a node of its own:
   epochnet ping <who>                round-trip times and loss (every node answers)
   epochnet speed --serve | <who>     throughput test over a reliable stream (--mb N)
   epochnet share <folder>            serve a folder's files (add --name files)
@@ -131,6 +136,14 @@ fn main() {
             }
             epochnet::node::fuzz::fuzz_irc(seed, cases / 10);
             println!("no panics");
+        }
+        #[cfg(unix)]
+        Some("daemon") => {
+            let r = config::with_config("daemon", &args[2..]).and_then(|a| apps::daemon(&a));
+            if let Err(e) = r {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
         }
         Some("init") => {
             if let Err(e) = config::init() {
@@ -448,11 +461,15 @@ impl App {
 
     fn on_stream(&mut self, e: StreamEvent) {
         match e {
-            StreamEvent::Opened { peer, id } => {
+            StreamEvent::Opened { peer, id, port: 0 } => {
                 self.incoming.insert((peer, id), Vec::new());
             }
+            // chat and files use the default port; this node runs no other services
+            StreamEvent::Opened { peer, id, .. } => self.node.stream_reset(&peer, id),
             StreamEvent::Data { peer, id, data } => {
-                self.incoming.entry((peer, id)).or_default().extend_from_slice(&data);
+                if let Some(b) = self.incoming.get_mut(&(peer, id)) {
+                    b.extend_from_slice(&data);
+                }
             }
             StreamEvent::Finished { peer, id } => {
                 let _ = self.node.stream_finish(&peer, id); // nothing to say back: close our side too

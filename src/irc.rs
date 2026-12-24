@@ -411,7 +411,7 @@ impl<C: Copy + Eq + Hash> Server<C> {
 // ------------------------------------------------- running it on epochnet
 
 use crate::stream::StreamEvent;
-use crate::{Error, Node};
+use crate::net::Net;
 use ed25519_dalek::VerifyingKey;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -459,11 +459,11 @@ impl Host {
     }
 
     /// Process the node's stream events. Returns log lines for the operator.
-    pub fn on_events(&mut self, node: &mut Node, events: Vec<StreamEvent>) -> Vec<String> {
+    pub fn on_events(&mut self, node: &mut dyn Net, events: Vec<StreamEvent>) -> Vec<String> {
         let mut log = Vec::new();
         for e in events {
             match e {
-                StreamEvent::Opened { peer, id } => {
+                StreamEvent::Opened { peer, id, .. } => {
                     let host = format!("{}.card", &hex::encode(peer.as_bytes())[..8]);
                     self.server.connect((peer, id), &host);
                     self.conns.insert((peer, id));
@@ -476,8 +476,8 @@ impl Host {
                         self.send(node, out);
                         if self.conns.contains(&(peer, id)) && !self.server.clients.contains_key(&(peer, id)) {
                             // they sent QUIT
-                            let _ = node.stream_write(&peer, id, b"ERROR :Closing link\r\n");
-                            let _ = node.stream_finish(&peer, id);
+                            let _ = node.write(&peer, id, b"ERROR :Closing link\r\n");
+                            let _ = node.finish(&peer, id);
                             self.drop_conn((peer, id));
                         }
                     }
@@ -485,7 +485,7 @@ impl Host {
                 StreamEvent::Finished { peer, id } => {
                     let out = self.server.disconnect((peer, id), "Connection closed");
                     self.send(node, out);
-                    let _ = node.stream_finish(&peer, id);
+                    let _ = node.finish(&peer, id);
                     if self.drop_conn((peer, id)) {
                         log.push(format!("- {} left", &hex::encode(peer.as_bytes())[..8]));
                     }
@@ -504,7 +504,7 @@ impl Host {
             self.last_ping = Instant::now();
             let ping = format!("PING :{}\r\n", self.server.name);
             for (peer, id) in self.conns.clone() {
-                let _ = node.stream_write(&peer, id, ping.as_bytes());
+                let _ = node.write(&peer, id, ping.as_bytes());
             }
         }
         log
@@ -515,9 +515,9 @@ impl Host {
         self.conns.remove(&c)
     }
 
-    fn send(&mut self, node: &mut Node, out: Out<Conn>) {
+    fn send(&mut self, node: &mut dyn Net, out: Out<Conn>) {
         for ((peer, id), line) in out {
-            if node.stream_write(&peer, id, format!("{line}\r\n").as_bytes()).is_err() {
+            if node.write(&peer, id, format!("{line}\r\n").as_bytes()).is_err() {
                 self.server.disconnect((peer, id), "Connection lost");
                 self.drop_conn((peer, id));
             }
@@ -534,19 +534,19 @@ pub struct Client {
 
 impl Client {
     /// Open a connection and register with `nick`.
-    pub fn connect(node: &mut Node, server: &VerifyingKey, nick: &str) -> Result<Self, Error> {
-        let id = node.open_stream(server);
-        node.stream_write(server, id, format!("NICK {nick}\r\nUSER {nick} 0 * :{nick}\r\n").as_bytes())?;
+    pub fn connect(node: &mut dyn Net, server: &VerifyingKey, nick: &str) -> Result<Self, String> {
+        let id = node.open(server, crate::net::ports::IRC)?;
+        node.write(server, id, format!("NICK {nick}\r\nUSER {nick} 0 * :{nick}\r\n").as_bytes())?;
         Ok(Client { server: *server, id, buf: LineBuf::default() })
     }
 
-    pub fn send(&self, node: &mut Node, line: &str) -> Result<(), Error> {
-        node.stream_write(&self.server, self.id, format!("{line}\r\n").as_bytes())
+    pub fn send(&self, node: &mut dyn Net, line: &str) -> Result<(), String> {
+        node.write(&self.server, self.id, format!("{line}\r\n").as_bytes())
     }
 
     /// Lines from the server in these events (PINGs are answered for you).
     /// The bool is false once the connection has ended.
-    pub fn on_events(&mut self, node: &mut Node, events: &[StreamEvent]) -> (Vec<String>, bool) {
+    pub fn on_events(&mut self, node: &mut dyn Net, events: &[StreamEvent]) -> (Vec<String>, bool) {
         let mut lines = Vec::new();
         let mut alive = true;
         for e in events {
@@ -714,7 +714,19 @@ mod tests {
 
     // ---------------------------------------------- over a real epochnet
 
-    use crate::{Clock, Identity, UdpTransport};
+    use crate::net::{Local, NetEvent, ports};
+    use crate::stream::StreamEvent;
+    use crate::{Clock, Identity, Node, UdpTransport};
+
+    fn streams(net: &mut Local) -> Vec<StreamEvent> {
+        net.take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                NetEvent::Stream(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
 
     #[test]
     fn chat_over_epochnet() {
@@ -722,51 +734,56 @@ mod tests {
         let mk = || {
             let mut n = Node::new(Identity::generate(), clock);
             n.add_transport(Box::new(UdpTransport::bind("127.0.0.1:0").unwrap()));
-            n
+            Local::new(n)
         };
         let (mut srv, mut a, mut b) = (mk(), mk(), mk());
-        let seed = srv.underlay();
+        srv.listen(ports::IRC).unwrap();
+        let seed = srv.node.underlay();
         for n in [&mut a, &mut b] {
-            n.add_peer(seed);
-            n.announce().unwrap();
+            n.node.add_peer(seed);
+            n.node.announce().unwrap();
         }
         let mut host = Host::new("chat.ek");
-        let card = srv.public();
-        let step = |srv: &mut Node, a: &mut Node, b: &mut Node, host: &mut Host| {
+        let card = srv.card();
+        let step = |srv: &mut Local, a: &mut Local, b: &mut Local, host: &mut Host| {
             for n in [&mut *srv, &mut *a, &mut *b] {
-                n.tick().unwrap();
-                n.poll().unwrap();
+                n.step();
             }
-            let ev = srv.take_stream_events();
+            let ev = streams(srv);
             host.on_events(srv, ev);
-            std::thread::sleep(Duration::from_millis(2));
         };
         for _ in 0..100 {
             step(&mut srv, &mut a, &mut b, &mut host);
         }
+        // a stream to a port nobody listens on is refused, and never reaches the host
+        let wrong = a.open(&card, 7).unwrap();
+        a.write(&card, wrong, b"NICK sneaky\r\n").unwrap();
         let mut ca = Client::connect(&mut a, &card, "alice").unwrap();
         let mut cb = Client::connect(&mut b, &card, "bob").unwrap();
         ca.send(&mut a, "JOIN #epoch").unwrap();
         cb.send(&mut b, "JOIN #epoch").unwrap();
         let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
         let mut sent = false;
+        let mut refused = false;
         for _ in 0..800 {
             step(&mut srv, &mut a, &mut b, &mut host);
-            let ea = a.take_stream_events();
+            let ea = streams(&mut a);
+            refused |= ea.iter().any(|e| matches!(e, StreamEvent::Reset { id, .. } if *id == wrong));
             got_a.extend(ca.on_events(&mut a, &ea).0);
-            let eb = b.take_stream_events();
+            let eb = streams(&mut b);
             got_b.extend(cb.on_events(&mut b, &eb).0);
             if !sent && got_b.iter().any(|l| l.contains("366 bob #epoch")) && got_a.iter().any(|l| l.contains("JOIN #epoch")) {
                 ca.send(&mut a, "PRIVMSG #epoch :hello over epochnet").unwrap();
                 sent = true;
             }
-            if got_b.iter().any(|l| l.contains("PRIVMSG #epoch :hello over epochnet")) {
+            if got_b.iter().any(|l| l.contains("PRIVMSG #epoch :hello over epochnet")) && refused {
                 break;
             }
         }
+        assert!(refused, "the stream to port 7 was refused");
         assert!(got_a.iter().any(|l| l.contains(" 001 alice ")), "alice registered");
         assert_eq!(host.connections(), 2);
-        let host_a = &hex::encode(a.public().as_bytes())[..8];
+        let host_a = &hex::encode(a.card().as_bytes())[..8];
         assert!(
             got_b.iter().any(|l| l == &format!(":alice!alice@{host_a}.card PRIVMSG #epoch :hello over epochnet")),
             "bob got alice's message, tagged with her card: {got_b:?}"
@@ -775,7 +792,7 @@ mod tests {
         ca.send(&mut a, "QUIT :bye").unwrap();
         for _ in 0..300 {
             step(&mut srv, &mut a, &mut b, &mut host);
-            let eb = b.take_stream_events();
+            let eb = streams(&mut b);
             got_b.extend(cb.on_events(&mut b, &eb).0);
             if got_b.iter().any(|l| l.contains("QUIT :bye")) {
                 break;

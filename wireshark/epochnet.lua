@@ -1,4 +1,4 @@
--- Wireshark dissector for epochnet (protocol version 2).
+-- Wireshark dissector for epochnet (protocol versions 2 and 3).
 --
 -- Decodes epochnet straight on Ethernet (EtherType 0x88B5) and over UDP
 -- (port 7700, plus a heuristic that finds it on any port). Sealed payloads
@@ -160,7 +160,7 @@ local function body(tvb, pinfo, tree, depth)
     local ty = tvb(1, 1):uint()
     local name = TYPES[ty] or string.format("type 0x%02x", ty)
     tree:add(f.version, tvb(0, 1))
-    if ver ~= 2 then tree:add_proto_expert_info(e_ver) end
+    if ver ~= 2 and ver ~= 3 then tree:add_proto_expert_info(e_ver) end
     tree:add(f.type, tvb(1, 1))
 
     if ty == 0x01 then
@@ -270,7 +270,8 @@ end
 -- recognise epochnet on any UDP port: right version, known type, sane length
 local function heuristic(tvb, pinfo, tree)
     local len = tvb:len()
-    if len < 3 or tvb(0, 1):uint() ~= 2 then return false end
+    local v = (len >= 1) and tvb(0, 1):uint() or 0
+    if len < 3 or (v ~= 2 and v ~= 3) then return false end
     local ty = tvb(1, 1):uint()
     local ok = (ty == 0x01 and len == 3 + CERT_LEN)
         or (ty == 0x02 and len >= DATA_HDR + TAG_LEN)
@@ -278,7 +279,7 @@ local function heuristic(tvb, pinfo, tree)
         or ((ty == 0x03 or ty == 0x06) and len == 26 + CERT_LEN)
         or (ty == 0x04 and len >= 11)
         or (ty == 0x07 and len >= 10 + 2 + 32 + 4 + 24 + 64 + 1)
-        or (ty == 0x09 and len > ENV_HDR + 2 and tvb(ENV_HDR, 1):uint() == 2)
+        or (ty == 0x09 and len > ENV_HDR + 2 and tvb(ENV_HDR, 1):uint() == v)
     if not ok then return false end
     dissect(tvb, pinfo, tree)
     pinfo.conversation = p
