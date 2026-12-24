@@ -275,6 +275,20 @@ On the wire, it's Ethernet with nothing in between:
 
 The exact byte layout of every packet is written down in [PROTOCOL.md](PROTOCOL.md).
 
+## Watching it in Wireshark
+
+`wireshark/epochnet.lua` decodes epochnet both on raw Ethernet (EtherType 0x88B5) and over UDP (port 7700, and any other port it recognises). Copy it into your Wireshark plugins folder (`~/.local/lib/wireshark/plugins/` on Linux, `%APPDATA%\Wireshark\plugins\` on Windows) and filter on `epochnet`. You see announcements, lookups and their replies, contacts with their links, name records, routed envelopes with the packet inside, and the epoch addresses on sealed packets. Payloads stay encrypted.
+
+```
+ANNOUNCE 7eef728c… epoch 5993758
+FIND_NAME c1b08dab… (query 90fc7ff5)
+NAMES files.ek
+DATA ek1:5bdf.77eb → ek1:58d7.6fa6, 132 sealed bytes, ttl 8
+ROUTED 6be58b25…→c78cdced… [FIND 6be58b25… (query 7d3b0fe2)]
+```
+
+Tested with tshark 4.2 on captures of real traffic over UDP and over three raw Ethernet cables joined by two routers. Wireshark won't run Lua plugins when started as root, so capture as root if you need to (or with `dumpcap`) and open the file as your normal user.
+
 ## Download
 
 Ready-made static binaries for Linux (x86_64, Raspberry Pi 64-bit `arm64`, Raspberry Pi 32-bit `armv7`) are on the [Releases](../../releases) page. They have no glibc dependency, so they run on any Linux distribution of that architecture. Each one is built by GitHub Actions whenever a version tag is pushed; every push also runs the full test suite and clippy.
