@@ -1,0 +1,63 @@
+name: Release
+
+# Push a tag like v0.2.0 to publish binaries, or run it by hand from the
+# Actions tab to just build them (they appear as downloadable artifacts).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # static (musl) binaries: no glibc version to match, run on any Linux
+          - name: linux-x86_64
+            target: x86_64-unknown-linux-musl
+          - name: linux-arm64          # Raspberry Pi 3/4/5 with a 64-bit OS
+            target: aarch64-unknown-linux-musl
+          - name: linux-armv7          # Raspberry Pi 2/3/4 with a 32-bit OS
+            target: armv7-unknown-linux-musleabihf
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install cross
+        run: cargo install cross --locked
+      - name: Build
+        run: cross build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          out=epochnet-${{ matrix.name }}
+          mkdir "$out"
+          cp target/${{ matrix.target }}/release/epochnet "$out/"
+          cp README.md LICENSE "$out/"
+          tar czf "$out.tar.gz" "$out"
+          sha256sum "$out.tar.gz" > "$out.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: epochnet-${{ matrix.name }}
+          path: epochnet-${{ matrix.name }}.tar.gz*
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

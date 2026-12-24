@@ -403,7 +403,7 @@ pub fn share(args: &[String]) -> Res<()> {
         let mut done = Vec::new();
         for (&(peer, id), up) in uploads.iter_mut() {
             while app.node.stream_backlog(&peer, id).is_some_and(|b| b < SHARE_BACKLOG) && up.left > 0 {
-                let want = (up.left as usize).min(SHARE_PIECE);
+                let want = up.left.min(SHARE_PIECE as u64) as usize;
                 match up.file.read(&mut piece[..want]) {
                     Ok(0) | Err(_) => {
                         // file shrank or broke under us: stop rather than send short

@@ -272,6 +272,10 @@ On the wire, it's Ethernet with nothing in between:
 - **Security basics:** tampered packets, replays, stale epochs, expired TTLs and strangers trying to read are all rejected.
 - **Config:** sections apply only to their command; keys load from hex or a file; key files are created owner-only and never overwritten.
 
+## Download
+
+Ready-made static binaries for Linux (x86_64, Raspberry Pi 64-bit `arm64`, Raspberry Pi 32-bit `armv7`) are on the [Releases](../../releases) page. They have no glibc dependency, so they run on any Linux distribution of that architecture. Each one is built by GitHub Actions whenever a version tag is pushed; every push also runs the full test suite and clippy.
+
 ## Usage
 
 ```

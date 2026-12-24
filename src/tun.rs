@@ -55,7 +55,7 @@ impl Tun {
         let file = OpenOptions::new().read(true).write(true).open("/dev/net/tun")?;
         let mut req = IfReq { name: [0; 16], flags: IFF_TUN | IFF_NO_PI, _pad: [0; 22] };
         req.name[..name.len()].copy_from_slice(name.as_bytes());
-        if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) } < 0 {
+        if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) } < 0 {
             return Err(io::Error::last_os_error());
         }
         ip(&["link", "set", "dev", name, "mtu", &TUN_MTU.to_string()])?;
