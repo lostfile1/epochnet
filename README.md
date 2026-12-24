@@ -218,6 +218,17 @@ alice$ curl -o got.bin http://bob.ek:8080/big.bin
 
 That run used IPv4, because this test machine's kernel has IPv6 switched off at boot. The IPv6 path, including full-size packets, the spoofing check and lookup by address, is covered by the test suite, but hasn't run with real programs yet.
 
+## Behind home routers: NAT hole punching
+
+Over UDP across the internet, most machines sit behind a home router that drops packets they didn't ask for. So two home machines can't just send to each other, even when a lookup gives each the other's public address. epochnet punches through:
+
+1. A finds B at the public address a mutual contact R reported (usually a public seed), but hasn't heard from B itself.
+2. A asks R to tell B "A is trying to reach you, from here". R fills in A's public address as R sees it.
+3. B greets that address. B's router now lets A in, and A's own packets have already opened A's router for B. From then on they talk directly.
+4. If that hasn't worked within 3 seconds (some routers make it impossible), A sends through R instead, and stays on that relayed route until B is heard from directly.
+
+Tested two ways. In a simulated internet in the test suite, the stream arrives directly through "cone" routers. Through symmetric routers it arrives through the seed. With punching switched off, the cone case fails outright. Then on real Linux NAT (`iptables MASQUERADE` with a normal home-router firewall, in network namespaces), a 5 MB download between two machines behind separate routers went directly between the routers in 1.2 s. The seed carried about 30 control packets. With punching switched off, the same download only went direct after about 7 s, when B happened to look A up on its own.
+
 ## Routers, gateways and mixed media
 
 A node can run several transports at once: any mix of Ethernet ports and UDP. Such a node is automatically a **router** between them.
@@ -266,7 +277,7 @@ On the wire, it's Ethernet with nothing in between:
   0x0000:  0201 00ae c30a 190c ...     <- epochnet version, announce, cert...
 ```
 
-## Tested (`cargo test`, 84 tests)
+## Tested (`cargo test`, 86 tests)
 
 - **Kademlia:** bucket placement, XOR ordering, full buckets keep live contacts, refresh addresses land in the right bucket. Bounded tables in a 60-node network. Lookup then direct delivery across 40 nodes (stress-run 30× without a miss). Join retries until a late seed appears. Greedy XOR forwarding. Tables survive an epoch change. Unsolicited replies are ignored.
 - **Streams:** clean transfer, a dropped frame every 5, 15% real packet loss each way, 600 KB to a node found by lookup, 3 MB across an epoch change, unreachable peers reset, no writes after finish.
@@ -292,6 +303,7 @@ On the wire, it's Ethernet with nothing in between:
 
 The exact byte layout of every packet is written down in [PROTOCOL.md](PROTOCOL.md).
 - **Daemon and ports:** two programs on one daemon can't take the same port; a stream to a port nobody serves is refused; streams both ways between a daemon program and a standalone node; a datagram reaches the program on its port with the sender's port; ping through the daemon; a name claimed by a program resolves to the daemon's card; ports are freed when a program exits; a second daemon on the same socket is refused; the socket is removed on exit. The IRC test runs over the same `Net` interface.
+- **NAT traversal:** a simulated internet with home routers (unsolicited packets dropped, cone or symmetric port mapping). Through cone routers a stream crosses and ends up direct; through symmetric ones it crosses via a relay. With punching off, the cone case fails (the control).
 
 ## Watching it in Wireshark
 
@@ -395,7 +407,7 @@ loop {
 - **Routing IDs are stable, so they're trackable.** Anyone who sees envelopes between cables can follow one node's routing ID over time, the way IP addresses can be followed. Traffic on a single cable uses epoch addresses only. This is a deliberate trade for a stable network, in line with epochnet being an addressing layer rather than an anonymity network.
 - **Routes through other cables are re-learned each epoch.** Relayed contacts don't pre-announce their next-epoch keys, so the first message to one after an epoch change needs a lookup.
 - **Clock agreement.** Nodes more than one epoch apart can't reach each other.
-- **UDP addresses inside lookup replies** are as the responder sees them. Behind NAT they may not work for you. NAT traversal (or falling back to "via me" relays) is a natural next step.
+- **Hole punching needs a mutual contact that both sides reach directly** (a public seed is the usual one), and it fails through routers that pick a new public port per destination ("symmetric NAT", common on mobile networks). It also fails through routers that answer unsolicited packets themselves instead of dropping them. In all those cases traffic relays through the mutual contact, which costs that node's bandwidth.
 - **Sybil and eclipse attacks.** Anyone can make keys, so a lot of fake nodes can crowd a region of the table. Certs stop them from impersonating real cards, but not from dropping lookups. S/Kademlia-style disjoint lookup paths would help.
 - **The route cache** (certs picked up while answering lookups) is capped at 4,096 entries and cleared each epoch. The table itself stays small.
 - **Single packets top out** around 1,300 bytes; anything larger should go as a stream. The CLI does this automatically.

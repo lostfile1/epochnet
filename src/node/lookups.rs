@@ -287,7 +287,15 @@ impl Node {
                 continue;
             }
             match (kind, link) {
-                (0, Some(l)) if l != from => self.learn(cert, l, 0, false),
+                (0, Some(l)) if l != from => {
+                    let addr = cert.address();
+                    self.learn(cert, l, 0, false);
+                    // remember who vouched for this direct link: if it turns out
+                    // to be behind a NAT, they can help us punch through
+                    if matches!(l, Link::Udp(_)) && self.routes.get(&addr).is_some_and(|r| !r.verified && r.hops == 0) {
+                        self.told_by.insert(addr, from);
+                    }
+                }
                 (0, Some(_)) => {} // that's the responder itself
                 _ => self.learn(cert, from, 1, false), // relay through the responder
             }

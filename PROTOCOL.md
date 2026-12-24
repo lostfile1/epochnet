@@ -101,6 +101,8 @@ version isn't 3, and packets shorter than 3 bytes.
 | 0x06 | FIND_NAME | 4.3 |
 | 0x07 | NAMES | 4.5 |
 | 0x09 | ROUTED | 4.6 |
+| 0x0a | PUNCH_REQ | 4.8 |
+| 0x0b | PUNCH | 4.8 |
 
 `MAX_HOPS` = 8.
 
@@ -229,6 +231,41 @@ loop guard true end to end. Envelopes can nest, up to MAX_HOPS deep.
 | 3 | MAC address (6), on the segment the reply arrived on | 7 |
 
 A link of a medium other than the one the reply came over is ignored.
+
+### 4.8 PUNCH_REQ (0x0a) and PUNCH (0x0b): NAT hole punching
+
+Two machines behind home routers can't send to each other unasked. When A
+wants to reach B at a UDP link that a responder R offered in NODES, and A
+hasn't heard from B directly, A asks R to pass a message on:
+
+```
+PUNCH_REQ, A → R
+ 0    1  version
+ 1    1  type = 0x0a
+ 2    1  ttl = 0
+ 3   16  B's routing ID
+19  136  A's cert
+```
+
+R checks the cert and that it reaches B directly over UDP. It then tells B
+where A's packets come from, as R sees them:
+
+```
+PUNCH, R → B
+ 0    1  version
+ 1    1  type = 0x0b
+ 2    1  ttl = 0
+ 3  136  A's cert
+139   …  A's link (§4.7), as R saw it
+```
+
+B accepts PUNCH only from a link it talks to directly. It answers by greeting
+that link with its announcements (§4.1). That opens B's router to A, while
+A's own packets to B have opened A's router to B. A re-asks every 0.7 s. If A
+hasn't heard from B directly after 3 s, it gives up and sends through R as a
+relayed route (hops 1), and keeps doing so for that card until it hears from
+B directly. Nodes act on at most 20 of each kind per second, and B greets a
+given card at most once per 0.35 s.
 
 ## 5. Inner payloads (inside DATA / DATA_CERT)
 

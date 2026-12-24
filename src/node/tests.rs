@@ -817,3 +817,90 @@ fn fuzz_packets_never_panic() {
 fn fuzz_irc_never_panics() {
     super::fuzz::fuzz_irc(7, 20_000);
 }
+
+// ------------------------------------------------------------ NAT traversal
+
+/// A public seed and two machines behind home routers. Returns (seed, a, b).
+fn nat_world(symmetric: bool) -> (Node, Node, Node, crate::transport::mem::Internet) {
+    use crate::transport::mem::{MemUdp, internet};
+    let net = internet();
+    let clock = Clock::new(3600);
+    let sa: SocketAddr = "198.51.100.1:7700".parse().unwrap();
+    let mut s = Node::new(Identity::generate(), clock);
+    s.add_transport(Box::new(MemUdp::public(&net, sa)));
+    let mut a = Node::new(Identity::generate(), clock);
+    a.add_transport(Box::new(MemUdp::behind_nat(&net, "10.0.0.2:5000".parse().unwrap(), "203.0.113.10".parse().unwrap(), symmetric)));
+    let mut b = Node::new(Identity::generate(), clock);
+    b.add_transport(Box::new(MemUdp::behind_nat(&net, "10.0.1.2:5000".parse().unwrap(), "203.0.113.20".parse().unwrap(), symmetric)));
+    // b joins and settles first; a arrives later, so b has never heard of a
+    // (as in a big network) and nothing opens b's router for it by chance
+    let step = |nodes: &mut [&mut Node]| {
+        for n in nodes.iter_mut() {
+            n.tick().unwrap();
+            n.poll().unwrap();
+        }
+    };
+    b.add_peer(Link::Udp(sa));
+    b.announce().unwrap();
+    for _ in 0..200 {
+        step(&mut [&mut s, &mut b]);
+    }
+    a.add_peer(Link::Udp(sa));
+    a.announce().unwrap();
+    for _ in 0..300 {
+        step(&mut [&mut s, &mut a, &mut b]);
+        if a.table_size() > 0 && s.table_size() >= 2 {
+            break;
+        }
+    }
+    assert!(b.resolve(&a.public()).is_none(), "b doesn't know a yet");
+    (s, a, b, net)
+}
+
+/// a sends a stream to b; returns what b got and how a ended up reaching b.
+fn send_across_nat(symmetric: bool) -> (Vec<u8>, Route, Link, usize) {
+    let (mut s, mut a, mut b, net) = nat_world(symmetric);
+    // the seed as a knows it
+    let seed_link = a.routes.values().find(|r| r.cert.identity == s.public()).map(|r| r.via);
+    let data: Vec<u8> = (0..30_000u32).map(|i| (i % 253) as u8).collect();
+    let id = a.send_bulk(&b.public(), &data).unwrap();
+    let mut got = Vec::new();
+    let t = Instant::now();
+    let mut done = false;
+    while t.elapsed() < Duration::from_secs(20) && !done {
+        for n in [&mut s, &mut a, &mut b] {
+            n.tick().unwrap();
+            n.poll().unwrap();
+        }
+        for e in b.take_stream_events() {
+            match e {
+                StreamEvent::Data { data, .. } => got.extend(data),
+                StreamEvent::Finished { .. } => done = true,
+                _ => {}
+            }
+        }
+        a.take_stream_events();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = id;
+    let r = a.routes.get(&epoch_address(&b.public(), a.current)).expect("a has a route to b");
+    let route = Route { cert: r.cert.clone(), via: r.via, hops: r.hops, verified: r.verified, last_seen: r.last_seen };
+    let dropped = net.lock().unwrap().dropped;
+    (got, route, seed_link.unwrap(), dropped)
+}
+
+#[test]
+fn hole_punching_through_home_routers() {
+    let (got, route, _, dropped) = send_across_nat(false);
+    assert_eq!(got.len(), 30_000, "b got the whole stream");
+    assert!(route.verified && route.hops == 0, "a talks to b directly: {:?} hops {}", route.via, route.hops);
+    // b's router dropped a's first packets: that's what the punch got around
+    assert!(dropped > 0);
+}
+
+#[test]
+fn symmetric_nat_falls_back_to_a_relay() {
+    let (got, route, seed, _) = send_across_nat(true);
+    assert_eq!(got.len(), 30_000, "b got the whole stream anyway");
+    assert_eq!((route.via, route.hops), (seed, 1), "through the seed, since no hole could be punched");
+}

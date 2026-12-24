@@ -278,6 +278,19 @@ impl Harness {
                     Err(_) => inner,
                 }
             }
+            9 if self.rng.gen_bool(0.3) => {
+                // hole punch request and relay
+                let mut p = vec![VERSION, if self.rng.gen_bool(0.5) { T_PUNCH_REQ } else { T_PUNCH }, 0];
+                if p[1] == T_PUNCH_REQ {
+                    p.extend_from_slice(&self.b.routing_id().0);
+                    p.extend(self.some_cert().encode());
+                } else {
+                    p.extend(self.some_cert().encode());
+                    let l = self.link_bytes();
+                    p.extend(l);
+                }
+                self.maybe_mutate(p, 0.5)
+            }
             8 => {
                 // routed envelopes, possibly nested, around something else
                 let mut p = self.packet();

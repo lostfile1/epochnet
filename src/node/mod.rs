@@ -30,6 +30,7 @@ use x25519_dalek::{PublicKey as DhPublic, StaticSecret};
 pub mod fuzz;
 mod ip;
 mod lookups;
+mod nat;
 mod registry;
 mod streams;
 #[cfg(test)]
@@ -48,6 +49,20 @@ const T_NAMES: u8 = 0x07;
 /// A packet for a node on another segment: [ver][type][ttl][dst 16][src 16][inner].
 /// Routers forward it by dst and remember which way src came from.
 const T_ROUTED: u8 = 0x09;
+/// "Tell this node I want to reach it": asks a mutual contact to start a NAT
+/// hole punch. ttl ‖ target rid ‖ asker cert.
+const T_PUNCH_REQ: u8 = 0x0a;
+/// "This node is trying to reach you, from here": greet that address so your
+/// NAT lets its packets in. ttl ‖ asker cert ‖ asker's link as seen by us.
+const T_PUNCH: u8 = 0x0b;
+/// Re-ask the mutual contact this often while punching...
+const PUNCH_EVERY: Duration = Duration::from_millis(700);
+/// ...and after this long without hearing from the target directly, give up
+/// and relay through that contact instead.
+const PUNCH_GIVE_UP: Duration = Duration::from_secs(3);
+/// Punch packets we act on per second (each kind), so they can't be used to
+/// aim traffic at someone.
+const PUNCH_RATE: u32 = 20;
 const ENV_HDR: usize = 3 + 16 + 16;
 
 /// First byte inside a sealed payload: what the rest is.
@@ -232,6 +247,16 @@ pub struct Node {
     seen: HashSet<(u64, [u8; 12])>,
     /// Contacts we've already said hello to this epoch.
     introduced: HashSet<EpochAddr>,
+    /// Who offered us a direct (UDP) link to a contact we haven't heard from
+    /// yet: the mutual contact that can relay a hole punch request.
+    told_by: HashMap<EpochAddr, Link>,
+    /// Hole punches in progress: target → (first try, last try).
+    punching: std::cell::RefCell<HashMap<EpochAddr, (Instant, Instant)>>,
+    /// Cards we couldn't punch through to, and the contact that relays for us.
+    nat_relay: HashMap<VerifyingKey, Link>,
+    /// Rate limits for acting on punch packets: (window start, count) each.
+    punch_budget: [(Instant, u32); 2],
+    punch_seen: HashMap<VerifyingKey, Instant>,
     current: u64,
     last_announce: Instant,
     last_refresh: Instant,
@@ -355,6 +380,11 @@ impl Node {
             lookup_log: Vec::new(),
             seen: HashSet::new(),
             introduced: HashSet::new(),
+            told_by: HashMap::new(),
+            punching: std::cell::RefCell::new(HashMap::new()),
+            nat_relay: HashMap::new(),
+            punch_budget: [(Instant::now(), 0); 2],
+            punch_seen: HashMap::new(),
             current: now,
             last_announce: Instant::now(),
             last_refresh: Instant::now(),
@@ -597,7 +627,19 @@ impl Node {
             _ => (via, hops, verified),
         };
         let now = Instant::now();
+        if verified && hops == 0 {
+            self.nat_relay.remove(&cert.identity); // heard directly: the hole is open
+            self.told_by.remove(&addr);
+        }
         let (replace, keep_verified) = match self.routes.get(&addr) {
+            // punching failed before: an unproven direct link won't work either
+            _ if !verified && hops == 0 && self.nat_relay.contains_key(&cert.identity) => {
+                let relay = self.nat_relay[&cert.identity];
+                if self.routes.get(&addr).is_none_or(|r| r.via != relay) {
+                    self.routes.insert(addr, Route { cert: cert.clone(), via: relay, hops: 1, verified: false, last_seen: now });
+                }
+                return;
+            }
             None => (true, false),
             // A plain multi-hop path only works if every relay on it knows the
             // destination; envelopes always find their way. Never trade one
@@ -680,6 +722,7 @@ impl Node {
     /// Housekeeping: rotate at epoch boundaries, re-announce, refresh the
     /// table. Call it regularly. Returns true if we moved to a new epoch.
     pub fn tick(&mut self) -> Result<bool, Error> {
+        self.punch_timeouts();
         let now = self.clock.epoch();
         let mut rotated = false;
         if now > self.current {
@@ -692,6 +735,7 @@ impl Node {
             self.routes.retain(|_, r| in_window(r.cert.epoch, now));
             self.seen.retain(|(e, _)| e + GRACE >= now);
             self.introduced.clear();
+            self.told_by.retain(|a, _| self.routes.contains_key(a));
             // Routing IDs don't change, so the table keeps its shape: we only
             // drop contacts that didn't pre-announce a cert for this epoch.
             let live: HashSet<EpochAddr> = self
@@ -824,6 +868,9 @@ impl Node {
         // If they've never heard from us directly (we found them through a
         // lookup, or reach them through a relay), introduce ourselves.
         let introduce = route.hops > 0 || !route.verified;
+        if route.hops == 0 && !route.verified {
+            self.maybe_punch(dst, &route.via);
+        }
         let mut nonce = [0u8; 12];
         OsRng.fill_bytes(&mut nonce);
         let kind = if introduce { T_DATA_CERT } else { T_DATA };
@@ -897,6 +944,8 @@ impl Node {
             T_ROUTED => self.on_routed(pkt, from),
             T_NAMES => self.on_names(pkt, from).map(|_| None),
             T_NODES => self.on_nodes(pkt, from).map(|_| None),
+            T_PUNCH_REQ => self.on_punch_req(pkt, from).map(|_| None),
+            T_PUNCH => self.on_punch(pkt, from).map(|_| None),
             _ => Err(Error::BadPacket),
         }
     }

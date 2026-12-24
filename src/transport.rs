@@ -350,4 +350,120 @@ pub(crate) mod mem {
             1500
         }
     }
+
+    // ------------------------------------------- a small internet with NAT
+
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    struct Nat {
+        public: Ipv4Addr,
+        /// A new public port for every destination (defeats hole punching).
+        symmetric: bool,
+        out: HashMap<(SocketAddr, Option<SocketAddr>), u16>,
+        inbound: HashMap<u16, SocketAddr>,
+        /// (public port, remote) pairs the inside has sent to: only those get in.
+        allowed: HashSet<(u16, SocketAddr)>,
+        next: u16,
+    }
+
+    #[derive(Default)]
+    pub struct World {
+        hosts: HashMap<SocketAddr, VecDeque<(Vec<u8>, SocketAddr)>>,
+        nats: HashMap<Ipv4Addr, Nat>, // keyed by the private address behind it
+        pub dropped: usize,
+    }
+    pub type Internet = Arc<Mutex<World>>;
+
+    pub fn internet() -> Internet {
+        Arc::new(Mutex::new(World::default()))
+    }
+
+    /// A UDP socket on the simulated internet.
+    pub struct MemUdp {
+        net: Internet,
+        addr: SocketAddr,
+    }
+
+    impl MemUdp {
+        pub fn public(net: &Internet, addr: SocketAddr) -> Self {
+            net.lock().unwrap().hosts.insert(addr, VecDeque::new());
+            MemUdp { net: net.clone(), addr }
+        }
+
+        /// A machine at `private`, behind a home router whose public address
+        /// is `public` (one router per machine here).
+        pub fn behind_nat(net: &Internet, private: SocketAddr, public: Ipv4Addr, symmetric: bool) -> Self {
+            let mut w = net.lock().unwrap();
+            w.hosts.insert(private, VecDeque::new());
+            let SocketAddr::V4(p) = private else { panic!("IPv4 only") };
+            w.nats.insert(
+                *p.ip(),
+                Nat { public, symmetric, out: HashMap::new(), inbound: HashMap::new(), allowed: HashSet::new(), next: 40000 },
+            );
+            MemUdp { net: net.clone(), addr: private }
+        }
+    }
+
+    impl World {
+        fn route(&mut self, from: SocketAddr, to: SocketAddr, pkt: &[u8]) {
+            // out through our own router, if we're behind one
+            let mut src = from;
+            if let SocketAddr::V4(f) = from
+                && let Some(nat) = self.nats.get_mut(f.ip())
+            {
+                let key = (from, nat.symmetric.then_some(to));
+                let port = match nat.out.get(&key) {
+                    Some(p) => *p,
+                    None => {
+                        let p = nat.next;
+                        nat.next += 1;
+                        nat.out.insert(key, p);
+                        nat.inbound.insert(p, from);
+                        p
+                    }
+                };
+                nat.allowed.insert((port, to));
+                src = SocketAddr::new(nat.public.into(), port);
+            }
+            // in through the destination's router, if it has one
+            let mut dst = to;
+            if let Some(nat) = self.nats.values().find(|n| SocketAddr::new(n.public.into(), to.port()) == to) {
+                match nat.inbound.get(&to.port()) {
+                    Some(inside) if nat.allowed.contains(&(to.port(), src)) => dst = *inside,
+                    _ => {
+                        self.dropped += 1; // unsolicited: the router drops it
+                        return;
+                    }
+                }
+            }
+            if let Some(q) = self.hosts.get_mut(&dst) {
+                q.push_back((pkt.to_vec(), src));
+            }
+        }
+    }
+
+    impl Transport for MemUdp {
+        fn send(&self, to: &Link, pkt: &[u8]) -> io::Result<()> {
+            let Link::Udp(to) = to else { return Err(io::Error::from(ErrorKind::InvalidInput)) };
+            self.net.lock().unwrap().route(self.addr, *to, pkt);
+            Ok(())
+        }
+        fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(usize, Link)>> {
+            let mut w = self.net.lock().unwrap();
+            Ok(w.hosts.get_mut(&self.addr).and_then(|q| q.pop_front()).map(|(p, from)| {
+                buf[..p.len()].copy_from_slice(&p);
+                (p.len(), Link::Udp(from))
+            }))
+        }
+        fn local(&self) -> Link {
+            Link::Udp(self.addr)
+        }
+        fn owns(&self, link: &Link) -> bool {
+            matches!(link, Link::Udp(_))
+        }
+        fn mtu(&self) -> usize {
+            1400
+        }
+    }
 }

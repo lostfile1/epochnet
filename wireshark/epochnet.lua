@@ -17,6 +17,7 @@ local p = Proto("epochnet", "epochnet")
 local TYPES = {
     [0x01] = "ANNOUNCE", [0x02] = "DATA", [0x03] = "FIND", [0x04] = "NODES",
     [0x05] = "DATA_CERT", [0x06] = "FIND_NAME", [0x07] = "NAMES", [0x09] = "ROUTED",
+    [0x0a] = "PUNCH_REQ", [0x0b] = "PUNCH",
 }
 local NAME_OPS = { [1] = "claim", [2] = "renew", [3] = "release" }
 local CERT_LEN = 136
@@ -234,6 +235,19 @@ local function body(tvb, pinfo, tree, depth)
             if more == 1 then name_op(tvb, 11 + n, tree, "Latest operation") end
         end
         return "NAMES " .. (nm and (nm .. ".ek") or "")
+    elseif ty == 0x0a then
+        if len < 19 then return name .. " (short)" end
+        tree:add(f.ttl, tvb(2, 1))
+        local tgt = hex16(tvb(3, 16))
+        tree:add(f.target, tvb(3, 16), tgt)
+        local s = cert(tvb, 19, tree, "Asker's certificate")
+        return "PUNCH_REQ reach " .. tgt:sub(1, 8) .. "… for " .. (s or "")
+    elseif ty == 0x0b then
+        if len < 3 + CERT_LEN then return name .. " (short)" end
+        tree:add(f.ttl, tvb(2, 1))
+        local s = cert(tvb, 3, tree, "Asker's certificate")
+        link(tvb, 3 + CERT_LEN, tree)
+        return "PUNCH greet " .. (s or "")
     elseif ty == 0x09 then
         if len < ENV_HDR then
             tree:add_proto_expert_info(e_short)
@@ -279,6 +293,8 @@ local function heuristic(tvb, pinfo, tree)
         or ((ty == 0x03 or ty == 0x06) and len == 26 + CERT_LEN)
         or (ty == 0x04 and len >= 11)
         or (ty == 0x07 and len >= 10 + 2 + 32 + 4 + 24 + 64 + 1)
+        or (ty == 0x0a and len == 19 + CERT_LEN)
+        or (ty == 0x0b and len >= 3 + CERT_LEN + 7)
         or (ty == 0x09 and len > ENV_HDR + 2 and tvb(ENV_HDR, 1):uint() == v)
     if not ok then return false end
     dissect(tvb, pinfo, tree)
